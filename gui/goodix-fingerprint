@@ -1,0 +1,381 @@
+#!/bin/bash
+# goodix-fingerprint – enroll, test and delete fingerprints (zenity GUI).
+# Part of https://github.com/anditv21/matebook-goodix-5110-fingerprint
+#
+# Language: English by default, German if chosen in the installer, via the
+# menu ("Language"), with GOODIX_FP_LANG=de, or when the system locale is German
+# and nothing else was chosen.
+set -u
+
+# Use the desktop session's display when started from elsewhere (e.g. SSH).
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+  for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]; do [ -S "$s" ] && export WAYLAND_DISPLAY="${s##*/}" && break; done
+  export DISPLAY=:0
+fi
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/goodix-fingerprint"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/goodix-fingerprint"
+LOG="$STATE_DIR/gui.log"
+STAGES=6                       # enroll stages of the patched driver
+USERNAME="$(id -un)"
+mkdir -p "$CONF_DIR" "$STATE_DIR"
+
+# ------------------------------------------------------------------ language
+LANG_CODE="${GOODIX_FP_LANG:-}"
+[ -z "$LANG_CODE" ] && [ -f "$CONF_DIR/lang" ] && LANG_CODE="$(cat "$CONF_DIR/lang")"
+if [ -z "$LANG_CODE" ]; then case "${LANG:-}" in de*) LANG_CODE=de;; *) LANG_CODE=en;; esac; fi
+
+# T key  -> translated text
+T() {
+  local k="$1"
+  if [ "$LANG_CODE" = de ]; then
+    case "$k" in
+      title) echo "Fingerabdruck";;
+      none_enrolled) echo "Noch kein Finger eingerichtet.";;
+      enrolled) echo "Eingerichtet:";;
+      what) echo "Was möchtest du tun?";;
+      m_enroll) echo "Finger einrichten";;
+      m_test) echo "Finger testen";;
+      m_manage) echo "Finger verwalten";;
+      mg_text) echo "Eingerichtete Finger:";;
+      mg_what) echo "Was möchtest du tun?";;
+      mg_rescan) echo "Finger neu scannen (ersetzt den alten Scan)";;
+      mg_delete) echo "Einzelne Finger löschen";;
+      mg_all) echo "Alle Fingerabdrücke löschen";;
+      mg_back) echo "Zurück";;
+      mg_pick_rescan) echo "Welchen Finger neu scannen?\nDer bisherige Scan wird ersetzt.";;
+      del_all_confirm) echo "Wirklich <b>alle</b> Fingerabdrücke löschen?";;
+      replace_note) echo "(✓ = schon eingerichtet – wird neu gescannt und ersetzt)";;
+      m_log) echo "Protokoll anzeigen";;
+      m_lang) echo "Language: English";;
+      pick) echo "Welche Finger möchtest du einrichten?\nDu kannst einen oder mehrere auswählen – sie werden nacheinander eingerichtet.";;
+      pick_none) echo "Kein Finger ausgewählt.";;
+      howto) echo "<b>So geht's:</b>\n\n1. Finger <b>flach auf den Sensor</b> legen (nicht wischen) und kurz halten.\n2. Bei „Stufe geschafft“: Finger <b>abheben</b> und <b>leicht versetzt</b> wieder auflegen.\n3. Das <b>$STAGES-mal</b> pro Finger wiederholen.\n\nAbbrechen geht jederzeit.";;
+      preparing) echo "Sensor wird vorbereitet …";;
+      place) echo "Finger jetzt <b>auflegen</b> und kurz still halten.";;
+      stage) echo "Stufe";;
+      of) echo "von";;
+      stage_ok) echo "geschafft – Finger <b>abheben</b> und leicht versetzt wieder auflegen.";;
+      retry) echo "↻ Nicht erkannt – Finger abheben, dann <b>flach und etwas fester</b> auflegen.";;
+      done_one) echo "ist eingerichtet.";;
+      next) echo "Als Nächstes:";;
+      all_done) echo "✅ Fertig! Eingerichtet:";;
+      test_now) echo "Jetzt testen";;
+      later) echo "Später";;
+      enroll_fail) echo "❌ Einrichten hat nicht geklappt.";;
+      try_again) echo "Einfach nochmal versuchen. Details im Protokoll:";;
+      cancelled) echo "Abgebrochen.";;
+      no_finger) echo "Es ist noch kein Finger eingerichtet.";;
+      verify_place) echo "Einen eingerichteten Finger <b>auflegen</b> …";;
+      verify_retry) echo "↻ Nicht erkannt – nochmal flach auflegen …";;
+      match) echo "✅ <b>Erkannt!</b> Der Fingerabdruck passt.";;
+      nomatch) echo "❌ <b>Nicht erkannt.</b>\n\nNochmal testen – oder den Finger neu einrichten\nund dabei die Position öfter leicht verändern.";;
+      test_err) echo "Fehler beim Test:";;
+      del_which) echo "Welche Fingerabdrücke löschen?";;
+      del_all) echo "Alle";;
+      del_confirm) echo "Wirklich löschen?";;
+      deleted) echo "Gelöscht.";;
+      col_finger) echo "Finger";;
+      unlock_hint) echo "Du kannst damit jetzt den Sperrbildschirm entsperren (und sudo, falls eingerichtet).";;
+      *) echo "$k";;
+    esac
+  else
+    case "$k" in
+      title) echo "Fingerprint";;
+      none_enrolled) echo "No finger enrolled yet.";;
+      enrolled) echo "Enrolled:";;
+      what) echo "What do you want to do?";;
+      m_enroll) echo "Enroll fingers";;
+      m_test) echo "Test a finger";;
+      m_manage) echo "Manage fingers";;
+      mg_text) echo "Enrolled fingers:";;
+      mg_what) echo "What do you want to do?";;
+      mg_rescan) echo "Re-scan a finger (replaces the old scan)";;
+      mg_delete) echo "Delete single fingers";;
+      mg_all) echo "Delete all fingerprints";;
+      mg_back) echo "Back";;
+      mg_pick_rescan) echo "Which finger do you want to re-scan?\nThe old scan will be replaced.";;
+      del_all_confirm) echo "Really delete <b>all</b> fingerprints?";;
+      replace_note) echo "(✓ = already enrolled – will be re-scanned and replaced)";;
+      m_log) echo "Show log";;
+      m_lang) echo "Sprache: Deutsch";;
+      pick) echo "Which fingers do you want to enroll?\nPick one or several – they are enrolled one after another.";;
+      pick_none) echo "No finger selected.";;
+      howto) echo "<b>How it works:</b>\n\n1. Place your finger <b>flat on the sensor</b> (don't swipe) and hold still briefly.\n2. When a stage is done: <b>lift</b> the finger and place it again <b>slightly shifted</b>.\n3. Repeat <b>$STAGES times</b> per finger.\n\nYou can cancel at any time.";;
+      preparing) echo "Preparing sensor …";;
+      place) echo "<b>Place</b> your finger now and hold still.";;
+      stage) echo "Stage";;
+      of) echo "of";;
+      stage_ok) echo "done – <b>lift</b> your finger and place it again slightly shifted.";;
+      retry) echo "↻ Not recognised – lift, then place it <b>flat and a bit firmer</b>.";;
+      done_one) echo "is enrolled.";;
+      next) echo "Next:";;
+      all_done) echo "✅ Done! Enrolled:";;
+      test_now) echo "Test now";;
+      later) echo "Later";;
+      enroll_fail) echo "❌ Enrollment failed.";;
+      try_again) echo "Just try again. Details in the log:";;
+      cancelled) echo "Cancelled.";;
+      no_finger) echo "No finger is enrolled yet.";;
+      verify_place) echo "<b>Place</b> an enrolled finger …";;
+      verify_retry) echo "↻ Not recognised – place it flat again …";;
+      match) echo "✅ <b>Recognised!</b> The fingerprint matches.";;
+      nomatch) echo "❌ <b>Not recognised.</b>\n\nTry again – or re-enroll the finger and vary\nthe position a little more between touches.";;
+      test_err) echo "Error while testing:";;
+      del_which) echo "Which fingerprints do you want to delete?";;
+      del_all) echo "All";;
+      del_confirm) echo "Really delete?";;
+      deleted) echo "Deleted.";;
+      col_finger) echo "Finger";;
+      unlock_hint) echo "You can now use it to unlock the lock screen (and sudo, if configured).";;
+      *) echo "$k";;
+    esac
+  fi
+}
+
+FINGERS=(right-index-finger left-index-finger right-thumb left-thumb right-middle-finger
+         left-middle-finger right-ring-finger left-ring-finger right-little-finger left-little-finger)
+
+finger_label() {
+  if [ "$LANG_CODE" = de ]; then
+    case "$1" in
+      right-index-finger) echo "Rechter Zeigefinger";;   left-index-finger) echo "Linker Zeigefinger";;
+      right-thumb) echo "Rechter Daumen";;                left-thumb) echo "Linker Daumen";;
+      right-middle-finger) echo "Rechter Mittelfinger";;  left-middle-finger) echo "Linker Mittelfinger";;
+      right-ring-finger) echo "Rechter Ringfinger";;      left-ring-finger) echo "Linker Ringfinger";;
+      right-little-finger) echo "Rechter kleiner Finger";; left-little-finger) echo "Linker kleiner Finger";;
+      *) echo "$1";;
+    esac
+  else
+    case "$1" in
+      right-index-finger) echo "Right index finger";;   left-index-finger) echo "Left index finger";;
+      right-thumb) echo "Right thumb";;                 left-thumb) echo "Left thumb";;
+      right-middle-finger) echo "Right middle finger";; left-middle-finger) echo "Left middle finger";;
+      right-ring-finger) echo "Right ring finger";;     left-ring-finger) echo "Left ring finger";;
+      right-little-finger) echo "Right little finger";; left-little-finger) echo "Left little finger";;
+      *) echo "$1";;
+    esac
+  fi
+}
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+msg() { zenity --info  --title "$(T title)" --width=460 --text="$1" 2>/dev/null; }
+err() { zenity --error --title "$(T title)" --width=460 --text="$1" 2>/dev/null; }
+
+# fprintd lets the logged-in desktop user manage their own prints; fall back to
+# passwordless sudo when started outside a desktop session.
+FP_PREFIX=(stdbuf -oL)
+if ! loginctl show-session "${XDG_SESSION_ID:-}" -p Active 2>/dev/null | grep -q yes && sudo -n true 2>/dev/null; then
+  FP_PREFIX=(sudo -n stdbuf -oL)
+fi
+fp() { "${FP_PREFIX[@]}" "$@"; }
+
+enrolled_list() { fp fprintd-list "$USERNAME" 2>&1 | sed -n 's/^ - #[0-9]*: //p'; }
+
+# Run a fprintd command behind a zenity progress window. Closing the window
+# (Cancel) stops the command immediately.
+#   run_with_progress <parser> <zenity args…> -- <command…>
+run_with_progress() {
+  local parser="$1"; shift
+  local zargs=()
+  while [ "$1" != "--" ]; do zargs+=("$1"); shift; done; shift
+  local fifo; fifo=$(mktemp -u); mkfifo "$fifo"
+  zenity --progress "${zargs[@]}" < "$fifo" 2>/dev/null & local zpid=$!
+  exec 4> "$fifo"
+  trap '' PIPE
+  exec 5< <(exec 4>&- "${FP_PREFIX[@]}" "$@" 2>&1)
+  local cpid=$!
+  ( exec 4>&- 5<&-; while kill -0 "$zpid" 2>/dev/null; do sleep 0.3; done; kill "$cpid" 2>/dev/null ) &
+  local wpid=$!
+  echo "# $(T preparing)" >&4
+  while IFS= read -r line <&5; do
+    log "$line"
+    "$parser" "$line" >&4 2>/dev/null
+  done
+  exec 5<&- 4>&-
+  wait "$zpid" 2>/dev/null
+  kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  trap - PIPE
+  rm -f "$fifo"
+}
+
+parse_enroll() {
+  case "$1" in
+    *"Enrolling"*)
+      echo "# $(T place)\n\n$(T stage) 1 $(T of) $STAGES" ;;
+    *enroll-stage-passed*)
+      ENROLL_N=$((ENROLL_N + 1)); local p=$((ENROLL_N * 100 / STAGES)); [ $p -gt 99 ] && p=99
+      echo "$p"
+      echo "# ✓ $(T stage) $ENROLL_N $(T of) $STAGES $(T stage_ok)" ;;
+    *enroll-retry-scan*|*enroll-finger-not-centered*|*enroll-swipe-too-short*|*enroll-remove-and-retry*)
+      echo "# $(T retry)\n\n$ENROLL_N $(T of) $STAGES" ;;
+    *enroll-completed*)
+      echo "ok" > "$RESULT_FILE"; echo "100" ;;
+    *enroll-failed*|*enroll-unknown-error*|*enroll-disconnected*|*enroll-data-full*|*"failed to claim"*|*"No devices"*|*NotAuthorized*|*PermissionDenied*)
+      echo "error: $1" > "$RESULT_FILE"; echo "100" ;;
+  esac
+}
+
+parse_verify() {
+  case "$1" in
+    *"Verifying"*)     echo "# $(T verify_place)" ;;
+    *verify-match*)    echo "ok" > "$RESULT_FILE"; echo "100" ;;
+    *verify-no-match*) echo "nomatch" > "$RESULT_FILE"; echo "100" ;;
+    *verify-retry-scan*|*verify-finger-not-centered*|*verify-remove-and-retry*|*verify-swipe-too-short*)
+                       echo "# $(T verify_retry)" ;;
+    *verify-unknown-error*|*verify-disconnected*|*"failed to claim"*|*NoEnrolledPrints*)
+                       echo "error: $1" > "$RESULT_FILE"; echo "100" ;;
+  esac
+}
+
+# Enroll one finger; returns 0 ok, 1 failed, 2 cancelled
+enroll_one() {
+  local finger="$1" result r
+  log "=== enroll: $finger ==="
+  result=$(mktemp); echo "cancelled" > "$result"
+  ENROLL_N=0; RESULT_FILE="$result"
+  run_with_progress parse_enroll --title "$(T title) – $(finger_label "$finger")" --width=460 \
+      --percentage=0 --auto-close --text="$(T preparing)" \
+      -- fprintd-enroll -f "$finger" "$USERNAME"
+  r=$(cat "$result"); rm -f "$result"
+  journalctl -u fprintd --since "-3min" --no-pager 2>/dev/null | tail -40 >> "$LOG"
+  log "result: $r"
+  case "$r" in
+    ok) return 0 ;;
+    cancelled) return 2 ;;
+    *) err "$(T enroll_fail)\n\n<tt>${r#error: }</tt>\n\n$(T try_again)\n<tt>$LOG</tt>"; return 1 ;;
+  esac
+}
+
+do_enroll() {
+  local have rows=() f sel
+  have="$(enrolled_list)"
+  for f in "${FINGERS[@]}"; do
+    local on=FALSE
+    [ "$f" = right-index-finger ] && [ -z "$have" ] && on=TRUE
+    local lbl; lbl="$(finger_label "$f")"
+    echo "$have" | grep -qx "$f" && lbl="$lbl  ✓"
+    rows+=("$on" "$lbl" "$f")
+  done
+  sel=$(zenity --list --checklist --title "$(T title)" --width=420 --height=480 \
+      --text="$(T pick)${have:+\n$(T replace_note)}" --column="" --column="$(T col_finger)" --column="id" \
+      --hide-column=3 --print-column=3 --separator=" " "${rows[@]}" 2>/dev/null) || return
+  [ -n "$sel" ] || { msg "$(T pick_none)"; return; }
+  enroll_list $sel
+}
+
+# Enroll the given fingers one after another (shared by enroll and re-scan)
+enroll_list() {
+  local f
+
+  msg "$(T howto)"
+  local done_list=() list=("$@") i=0
+  for f in "${list[@]}"; do
+    i=$((i + 1))
+    enroll_one "$f"; local rc=$?
+    [ $rc -eq 2 ] && { log "enroll cancelled"; break; }
+    [ $rc -eq 0 ] && done_list+=("$(finger_label "$f")")
+    if [ $rc -eq 0 ] && [ $i -lt ${#list[@]} ]; then
+      msg "✅ <b>$(finger_label "$f")</b> $(T done_one)\n\n$(T next) <b>$(finger_label "${list[$i]}")</b>" || break
+    fi
+  done
+  if [ ${#done_list[@]} -gt 0 ]; then
+    local names; names=$(printf '%s, ' "${done_list[@]}"); names=${names%, }
+    if zenity --question --title "$(T title)" --width=460 --ok-label="$(T test_now)" --cancel-label="$(T later)" \
+         --text="$(T all_done) <b>$names</b>\n\n$(T unlock_hint)" 2>/dev/null; then
+      do_verify
+    fi
+  fi
+}
+
+do_verify() {
+  [ -n "$(enrolled_list)" ] || { err "$(T no_finger)"; return; }
+  log "=== verify ==="
+  local result r; result=$(mktemp); echo "cancelled" > "$result"; RESULT_FILE="$result"
+  run_with_progress parse_verify --pulsate --auto-close --title "$(T title) – $(T m_test)" --width=420 \
+      --text="$(T preparing)" -- fprintd-verify "$USERNAME"
+  r=$(cat "$result"); rm -f "$result"
+  log "verify result: $r"
+  case "$r" in
+    ok)        msg "$(T match)" ;;
+    nomatch)   err "$(T nomatch)" ;;
+    cancelled) ;;
+    *)         err "$(T test_err)\n<tt>${r#error: }</tt>" ;;
+  esac
+}
+
+delete_some() {
+  local have="$1" rows=() f sel
+  while read -r f; do rows+=(FALSE "$(finger_label "$f")" "$f"); done <<< "$have"
+  sel=$(zenity --list --checklist --title "$(T title) – $(T m_manage)" --width=400 --height=420 \
+      --text="$(T del_which)" --column="" --column="$(T col_finger)" --column="id" \
+      --hide-column=3 --print-column=3 --separator=" " "${rows[@]}" 2>/dev/null) || return
+  [ -n "$sel" ] || return
+  zenity --question --title "$(T title)" --width=360 --text="$(T del_confirm)" 2>/dev/null || return
+  log "=== delete: $sel ==="
+  for f in $sel; do fp fprintd-delete "$USERNAME" -f "$f" >> "$LOG" 2>&1; done
+  msg "$(T deleted)"
+}
+
+do_manage() {
+  local have rows=() f sel action list_txt
+  while true; do
+    have="$(enrolled_list)"
+    [ -n "$have" ] || { msg "$(T no_finger)"; return; }
+    list_txt=$(while read -r f; do printf '  • %s\n' "$(finger_label "$f")"; done <<< "$have")
+    action=$(zenity --list --title "$(T title) – $(T m_manage)" --width=460 --height=400 \
+        --text="$(T mg_text)\n$list_txt" --column="$(T mg_what)" --column="id" --hide-column=2 --print-column=2 \
+        "$(T mg_rescan)" rescan "$(T mg_delete)" delete "$(T mg_all)" all "$(T mg_back)" back 2>/dev/null) || return
+    case "$action" in
+      rescan)
+        rows=(); local first=TRUE
+        while read -r f; do rows+=("$first" "$(finger_label "$f")" "$f"); first=FALSE; done <<< "$have"
+        sel=$(zenity --list --radiolist --title "$(T title) – $(T m_manage)" --width=400 --height=420 \
+            --text="$(T mg_pick_rescan)" --column="" --column="$(T col_finger)" --column="id" \
+            --hide-column=3 --print-column=3 "${rows[@]}" 2>/dev/null) || continue
+        [ -n "$sel" ] && enroll_list "$sel" ;;
+      delete) delete_some "$have" ;;
+      all)
+        if zenity --question --title "$(T title)" --width=380 --text="$(T del_all_confirm)" 2>/dev/null; then
+          log "=== delete all ==="
+          fp fprintd-delete "$USERNAME" >> "$LOG" 2>&1
+          msg "$(T deleted)"
+        fi ;;
+      *) return ;;
+    esac
+  done
+}
+
+toggle_lang() {
+  [ "$LANG_CODE" = de ] && LANG_CODE=en || LANG_CODE=de
+  echo "$LANG_CODE" > "$CONF_DIR/lang"
+}
+
+# --------------------------------------------------------------------- menu
+case "${1:-}" in
+  --enroll) do_enroll; exit 0;;
+  --verify) do_verify; exit 0;;
+esac
+while true; do
+  list="$(enrolled_list)"
+  if [ -n "$list" ]; then
+    status="$(T enrolled) $(echo "$list" | while read -r f; do printf '%s, ' "$(finger_label "$f")"; done | sed 's/, $//')"
+  else
+    status="$(T none_enrolled)"
+  fi
+  choice=$(zenity --list --title "$(T title)" --width=460 --height=360 \
+      --text="$status" --column="$(T what)" --column="id" --hide-column=2 --print-column=2 \
+      "$(T m_enroll)" enroll "$(T m_test)" verify "$(T m_manage)" manage \
+      "$(T m_log)" log "$(T m_lang)" lang 2>/dev/null) || exit 0
+  case "$choice" in
+    enroll) do_enroll ;;
+    verify) do_verify ;;
+    manage) do_manage ;;
+    log)    touch "$LOG"; zenity --text-info --title "$(T title) – $(T m_log)" --filename="$LOG" \
+              --width=800 --height=560 2>/dev/null ;;
+    lang)   toggle_lang ;;
+    *) exit 0 ;;
+  esac
+done

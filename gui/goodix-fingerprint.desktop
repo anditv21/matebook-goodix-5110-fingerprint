@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprint
+Name[de]=Fingerabdruck
+GenericName=Fingerprint setup
+GenericName[de]=Fingerabdruck einrichten
+Comment=Enroll, test and delete fingerprints
+Comment[de]=Fingerabdrücke einrichten, testen und löschen
+Icon=fingerprint
+Exec=/usr/local/bin/goodix-fingerprint
+Terminal=false
+Categories=Settings;Security;
+Keywords=fingerprint;fprint;goodix;biometric;Fingerabdruck;

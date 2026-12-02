@@ -1,0 +1,44 @@
+# Patched libfprint for the Goodix 27c6:5110 sensor (Huawei MateBook 14 2021 and others).
+# Based on the AUR package libfprint-goodixtls511-git (Chris Na), pinned to the tested commit.
+
+pkgname=libfprint-goodix5110
+pkgver=1.94.r1813.8c36740
+pkgrel=2
+pkgdesc="libfprint with a working driver for the Goodix 27c6:5110 TLS fingerprint sensor (patched, pinned)"
+arch=('x86_64')
+url="https://github.com/buxel/libfprint"
+license=('LGPL-2.1-or-later')
+provides=('libfprint' 'libfprint-2.so=2-64')
+conflicts=('libfprint' 'libfprint-goodixtls-git' 'libfprint-goodixtls511-git')
+depends=('glib2' 'glibc' 'gnutls' 'libgudev' 'libgusb' 'openssl' 'pixman')
+makedepends=('git' 'meson' 'pkgconf' 'glib2-devel')
+optdepends=('fprintd: D-Bus daemon for fingerprint authentication')
+
+_commit=8c3674092ed29bfc6bf0fcf73b24fd821393508c
+source=("libfprint::git+${url}.git#commit=${_commit}"
+        "goodix-5110-matebook.patch")
+sha256sums=('SKIP'
+            '5f71acc41d353d38660d4d613638b6427752623d7ea41407d395c25797fcb9c0')
+
+prepare() {
+    cd libfprint
+    git apply "${srcdir}/goodix-5110-matebook.patch"
+}
+
+build() {
+    cd libfprint
+    meson setup build \
+        --buildtype=release \
+        --prefix=/usr \
+        -Ddoc=false \
+        -Dgtk-examples=false \
+        -Dintrospection=false \
+        -Dinstalled-tests=false \
+        -Dgoodixtls=enabled
+    ninja -C build
+}
+
+package() {
+    cd libfprint
+    DESTDIR="${pkgdir}" ninja -C build install
+}

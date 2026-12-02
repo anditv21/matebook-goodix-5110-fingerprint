@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = plasma-desktop
+
+[Action]
+Description = Re-adding fingerprint indicator to the KDE lock screen...
+When = PostTransaction
+Exec = /usr/local/share/goodix-fingerprint/lockscreen/apply-lockscreen.sh

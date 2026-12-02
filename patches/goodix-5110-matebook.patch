@@ -1,0 +1,1350 @@
+diff --git a/libfprint/drivers/goodixtls/goodix.c b/libfprint/drivers/goodixtls/goodix.c
+index 1a61cc9..377eba5 100644
+--- a/libfprint/drivers/goodixtls/goodix.c
++++ b/libfprint/drivers/goodixtls/goodix.c
+@@ -388,6 +388,18 @@ goodix_receive_pack(FpDevice *dev, guint8 *data, guint32 length)
+ 
+     case GOODIX_FLAGS_TLS:
+       fp_dbg("Got TLS msg");
++      /* LOCAL PATCH: only image capture, TLS connection requests and the
++       * handshake (cmd 0) are answered with TLS records.  A TLS record that
++       * arrives while a clear-text command is pending is left over from an
++       * interrupted session (fprintd killed, suspend) and must not be taken
++       * as that command's reply. */
++      if (priv->cmd != 0 && priv->cmd != GOODIX_CMD_MCU_GET_IMAGE &&
++          priv->cmd != GOODIX_CMD_REQUEST_TLS_CONNECTION)
++        {
++          fp_warn("discarding stale TLS record (%u bytes) during command 0x%02x",
++                  payload_len, priv->cmd);
++          break;
++        }
+       goodix_receive_done(dev, payload, payload_len, NULL);
+       break;
+ 
+@@ -649,8 +661,13 @@ goodix_send_mcu_switch_to_fdt_mode(FpDevice *dev, const guint8 *mode, guint16 le
+                                    GDestroyNotify free_func,
+                                    GoodixDefaultCallback callback, gpointer user_data)
+ {
+-  guint8 *payload = g_malloc(length);
+-  memcpy(payload, mode, length);
++  /* LOCAL PATCH: like fdt_up (0x0e) and fdt_down (0x0c) the FDT_MODE payload
++   * starts with its operation byte 0x0d.  Without it the sensor is left in an
++   * undefined detect mode (frames clip, finger-down fires on noise). */
++  guint8 *payload = g_malloc(length + 1);
++  memcpy(payload + 1, mode, length);
++  payload[0] = 0x0d;
++  length += 1;
+   if (free_func)
+     free_func((void *)mode);
+ 
+@@ -902,6 +919,24 @@ goodix_reset_state(FpDevice *dev)
+   priv->user_data = NULL;
+ }
+ 
++/* LOCAL PATCH: abort the command that is currently waiting for the sensor
++ * (e.g. FDT_DOWN, which waits for a finger with no timeout) by completing it
++ * with a G_IO_ERROR_CANCELLED error, so the owning state machine unwinds. */
++gboolean
++goodix_cancel_pending(FpDevice *dev)
++{
++  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
++  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(self);
++
++  if (!(priv->ack || priv->reply) || !priv->callback)
++    return FALSE;
++  fp_dbg("cancelling pending command 0x%02x", priv->cmd);
++  goodix_receive_done(dev, NULL, 0,
++                      g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                                          "Operation was cancelled"));
++  return TRUE;
++}
++
+ gboolean
+ goodix_dev_deinit(FpDevice *dev, GError **error)
+ {
+@@ -1179,9 +1214,14 @@ goodix_tls_ready_image_handler(FpDevice *dev, guint8 *data, guint16 length,
+       return;
+     }
+ 
+-  guint8 *buff = g_malloc(G_MAXUINT16);
++  /* LOCAL PATCH: image frame is a few KiB; asking for 0xffff made
++     gnutls_record_recv wait for data the sensor never sends / invalid record length. */
++  const guint32 rsize = 0x10000; /* image can be ONE ~22240B TLS record; 0x4000 too small -> -417 */
++  guint8 *buff = g_malloc(rsize);
+   GError *err = NULL;
+-  int read_size = goodix_tls_server_read(priv->tls_hop, buff, G_MAXUINT16, &err);
++  int read_size = goodix_tls_server_read(priv->tls_hop, buff, rsize, &err);
++  if (read_size < 0 && err)
++    fp_warn ("TLS image read failed: %s", err->message);
+ 
+   if (read_size <= 0)
+     {
+@@ -1190,6 +1230,15 @@ goodix_tls_ready_image_handler(FpDevice *dev, guint8 *data, guint16 length,
+       return;
+     }
+ 
++  fp_dbg("TLS image plaintext: %d bytes", read_size);
++  {
++    const char *dump = g_getenv("GOODIX_DUMP_DIR");
++    if (dump) {
++      static int n = 0;
++      g_autofree char *fn = g_strdup_printf("%s/img_%03d.bin", dump, n++);
++      g_file_set_contents(fn, (const char *) buff, read_size, NULL);
++    }
++  }
+   callback(dev, buff, read_size, cb_info->user_data, NULL);
+   g_free(buff);
+ }
+diff --git a/libfprint/drivers/goodixtls/goodix.h b/libfprint/drivers/goodixtls/goodix.h
+index c80d162..461da2c 100644
+--- a/libfprint/drivers/goodixtls/goodix.h
++++ b/libfprint/drivers/goodixtls/goodix.h
+@@ -201,6 +201,9 @@ goodix_dev_deinit(FpDevice *dev, GError **error);
+ void
+ goodix_reset_state(FpDevice *dev);
+ 
++gboolean
++goodix_cancel_pending(FpDevice *dev);
++
+ /* ---- DEV SECTION END ---- */
+ 
+ /* ----------------------------------------------------------------------------- */
+diff --git a/libfprint/drivers/goodixtls/goodix511.c b/libfprint/drivers/goodixtls/goodix511.c
+index f120b4a..7ecade2 100644
+--- a/libfprint/drivers/goodixtls/goodix511.c
++++ b/libfprint/drivers/goodixtls/goodix511.c
+@@ -45,6 +45,7 @@ struct _FpiDeviceGoodixTls511
+   FpiDeviceGoodixTls parent;
+ 
+   guint8 *otp;
++  guint16 otp_len;
+ };
+ 
+ G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls511, fpi_device_goodixtls511, FPI,
+@@ -86,26 +87,35 @@ otp_write_run(FpiSsm *ssm, FpDevice *dev)
+   guint16 data = 0;
+   FpiDeviceGoodixTls511 *self = FPI_DEVICE_GOODIXTLS511(dev);
+   guint8 *otp = self->otp;
++  const char *dac_env = g_getenv("GOODIX_DAC");
++  if (dac_env && strlen(dac_env) == 8 && fpi_ssm_get_cur_state(ssm) == OTP_WRITE_1) {
++    for (int i = 0; i < 4; i++) {
++      char hx[3] = { dac_env[2 * i], dac_env[2 * i + 1], 0 };
++      otp[46 + i] = (guint8) strtoul(hx, NULL, 16);
++    }
++    self->otp_len = 64;
++  }
+ 
+   switch (fpi_ssm_get_cur_state(ssm))
+     {
+     case OTP_WRITE_1:
+-      data = otp[46] << 4 | 8;
++      data = (46 < self->otp_len ? otp[46] : 0) << 4 | 8;
+       break;
+ 
+     case OTP_WRITE_2:
+-      data = otp[47];
++      data = (47 < self->otp_len ? otp[47] : 0);
+       break;
+ 
+     case OTP_WRITE_3:
+-      data = otp[48];
++      data = (48 < self->otp_len ? otp[48] : 0);
+       break;
+ 
+     case OTP_WRITE_4:
+-      data = otp[49];
++      data = (49 < self->otp_len ? otp[49] : 0);
+       break;
+     }
+ 
++  fp_dbg("OTP write reg 0x%04x = 0x%04x", otp_write_addrs[fpi_ssm_get_cur_state(ssm)], data);
+   goodix_send_write_sensor_register(dev, otp_write_addrs[fpi_ssm_get_cur_state(ssm)],
+                                     data, goodixtls5xx_check_none, ssm);
+   if (fpi_ssm_get_cur_state(ssm) == OTP_WRITE_NUM - 1)
+@@ -120,15 +130,31 @@ read_otp_callback(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError
+       fpi_ssm_mark_failed(ssm, err);
+       return;
+     }
+-  if (len < 64)
++  if (len < 32)
+     {
+       fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
+-                                           "OTP is invalid (len: %d)", 64));
++                                           "OTP is invalid (len: %d)", len));
+       return;
+     }
+   FpiDeviceGoodixTls511 *self = FPI_DEVICE_GOODIXTLS511(dev);
+-  self->otp = g_malloc(len);
++  self->otp_len = len;
++  self->otp = g_malloc0(MAX(64, len));
+   memcpy(self->otp, data, len);
++  {
++    g_autofree gchar *hex = data_to_str(data, len);
++    fp_dbg("OTP (%u bytes): %s", len, hex);
++  }
++  if (len < 64 && !g_getenv("GOODIX_DAC"))
++    {
++      /* LOCAL PATCH: GF_ST411SEC_APP_1211x parts return a 32-byte OTP with a
++       * different layout; there are no DAC bytes at [46..49].  Writing the
++       * GF511 DAC registers with garbage/zero saturates the sensor, so leave
++       * the firmware defaults alone. */
++      fp_dbg("short OTP (%u bytes): keeping firmware DAC defaults", len);
++      g_clear_pointer(&self->otp, g_free);
++      fpi_ssm_next_state(ssm);
++      return;
++    }
+   FpiSsm *otp_ssm = fpi_ssm_new(dev, otp_write_run, OTP_WRITE_NUM);
+   fpi_ssm_start_subsm(ssm, otp_ssm);
+ }
+@@ -218,20 +244,32 @@ get_mcu_config(void)
+   return cfg;
+ }
+ 
++/* LOCAL PATCH: the sensor geometry depends on the part.  Stock GF511 sends
++ * 88x80 (10573 B raw); the GF_ST411SEC_APP_12118 build on Huawei MateBook
++ * 14 2021 (27c6:5110) sends 132x112 (22189 B raw) with a 1px dead border. */
+ static FpImage *
+ crop_frame(guint8 *frame)
+ {
+-  FpImage *img = fp_image_new(GOODIX511_WIDTH, GOODIX511_HEIGHT);
++  FpiDeviceGoodixTls5xxClass *cls =
++      g_type_class_peek(fpi_device_goodixtls511_get_type());
++  int sw = cls->scan_width, sh = cls->scan_height;
++  int x0, y0, w, h;
+ 
+-  img->flags |= FPI_IMAGE_PARTIAL;
+-  for (int y = 0; y != GOODIX511_HEIGHT; ++y)
++  if (sw == GOODIX511_SCAN_WIDTH)
+     {
+-      for (int x = 0; x != GOODIX511_WIDTH; ++x)
+-        {
+-          const int idx = x + y * GOODIX511_SCAN_WIDTH;
+-          img->data[x + y * GOODIX511_WIDTH] = frame[idx];
+-        }
++      x0 = 0; y0 = 0; w = GOODIX511_WIDTH; h = GOODIX511_HEIGHT;
+     }
++  else
++    {
++      x0 = 2; y0 = 2; w = sw - 4; h = sh - 4;
++    }
++
++  FpImage *img = fp_image_new(w, h);
++
++  img->flags |= FPI_IMAGE_PARTIAL;
++  for (int y = 0; y != h; ++y)
++    for (int x = 0; x != w; ++x)
++      img->data[x + y * w] = frame[(x + x0) + (y + y0) * sw];
+   return img;
+ }
+ 
+@@ -262,7 +300,7 @@ fpi_device_goodixtls511_class_init(FpiDeviceGoodixTls511Class *class)
+   /* 20 enrollment stages: validated by SIGFM benchmark — reducing to 15
+    * raises FRR by ~12 pp; reducing to 10 raises FRR by ~23 pp; increasing
+    * to 30 shows no improvement.  The Windows driver uses 20 as well. */
+-  dev_class->nr_enroll_stages = 20;
++  dev_class->nr_enroll_stages = 6; /* LOCAL PATCH: 132x112 sensor covers more area per touch */
+ 
+   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+   dev_class->temp_hot_seconds = -1; /* sensor has no overcurrent risk */
+diff --git a/libfprint/drivers/goodixtls/goodix511.h b/libfprint/drivers/goodixtls/goodix511.h
+index b3bdd4c..eba297b 100644
+--- a/libfprint/drivers/goodixtls/goodix511.h
++++ b/libfprint/drivers/goodixtls/goodix511.h
+@@ -33,7 +33,7 @@
+  * dynamically — see goodixtls5xx_check_preset_psk_read(). */
+ #define GOODIX_511_PSK_FLAGS (0xbb020003)
+ 
+-#define GOODIX_511_RESET_NUMBER (2048)
++#define GOODIX_511_RESET_NUMBER (1024)
+ 
+ static const guint8 goodix_511_config[]
+     = { 0x70, 0x11, 0x60, 0x71, 0x2c, 0x9d, 0x2c, 0xc9, 0x1c, 0xe5, 0x18, 0xfd, 0x00,
+diff --git a/libfprint/drivers/goodixtls/goodix5xx.c b/libfprint/drivers/goodixtls/goodix5xx.c
+index 7b04d05..050c8ce 100644
+--- a/libfprint/drivers/goodixtls/goodix5xx.c
++++ b/libfprint/drivers/goodixtls/goodix5xx.c
+@@ -69,6 +69,47 @@ enum SCAN_STAGES
+   SCAN_STAGE_NUM,
+ };
+ 
++/* LOCAL PATCH: dynamic finger-detect (FDT) thresholds.
++ * The FDT_MODE (0x36) reply carries the current per-zone base level of the
++ * six detection zones (LE u16 at payload[4..15]).  Measured on the
++ * GF_ST411SEC_APP_12118 part: with no finger, FDT_DOWN fires for a zone
++ * threshold T <= (base >> 1) - 0x1e and stays quiet above it (noise < 2).
++ * Fixed tables tuned for other units either miss the finger or fire on noise,
++ * so derive T = (base >> 1) - 0x1e + GOODIX_FDT_MARGIN from the live base. */
++#define GOODIX_FDT_MARGIN 0x0e
++static guint8 fdt_dyn[13];
++static gboolean fdt_dyn_valid = FALSE;
++
++static void
++fdt_mode_reply_cb(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError *err)
++{
++  if (err)
++    {
++      fpi_ssm_mark_failed(ssm, err);
++      return;
++    }
++  if (data && len >= 16)
++    {
++      int margin = GOODIX_FDT_MARGIN;
++      const char *env = g_getenv("GOODIX_FDT_MARGIN");
++      if (env)
++        margin = (int) g_ascii_strtoll(env, NULL, 0);
++      fdt_dyn[0] = 0x01;
++      for (int z = 0; z < 6; z++)
++        {
++          int base = data[4 + 2 * z] | (data[5 + 2 * z] << 8);
++          int t = (base >> 1) - 0x1e + margin;
++          fdt_dyn[1 + 2 * z] = 0x80;
++          fdt_dyn[2 + 2 * z] = (guint8) CLAMP(t, 0x10, 0xff);
++        }
++      fdt_dyn_valid = TRUE;
++      g_autofree gchar *b = data_to_str(data + 4, 12);
++      g_autofree gchar *th = data_to_str(fdt_dyn, sizeof(fdt_dyn));
++      fp_dbg("FDT base %s -> thresholds %s", b, th);
++    }
++  fpi_ssm_next_state(ssm);
++}
++
+ static void
+ send_switch_mode(FpDevice *dev, gpointer ssm,
+                  void (*mode_switch)(FpDevice *, const guint8 *, guint16, GDestroyNotify,
+@@ -77,6 +118,18 @@ send_switch_mode(FpDevice *dev, gpointer ssm,
+   FpiDeviceGoodixTls5xxClass *cls = FPI_DEVICE_GOODIXTLS5XX_GET_CLASS(dev);
+   GoodixTls5xxMcuConfig cfg = cls->get_mcu_cfg();
+ 
++  if (mode_switch == goodix_send_mcu_switch_to_fdt_mode)
++    {
++      mode_switch(dev, cfg.data, cfg.data_len, cfg.free_fn, fdt_mode_reply_cb, ssm);
++      return;
++    }
++  if (fdt_dyn_valid)
++    {
++      if (cfg.free_fn)
++        cfg.free_fn((gpointer) cfg.data);
++      mode_switch(dev, fdt_dyn, sizeof(fdt_dyn), NULL, goodixtls5xx_check_none_cmd, ssm);
++      return;
++    }
+   mode_switch(dev, cfg.data, cfg.data_len, cfg.free_fn, goodixtls5xx_check_none_cmd, ssm);
+ }
+ static void
+@@ -90,12 +143,35 @@ on_calibrate_scan(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError
+   FpiDeviceGoodixTls5xx *self = FPI_DEVICE_GOODIXTLS5XX(dev);
+   FpiDeviceGoodixTls5xxPrivate *priv = fpi_device_goodixtls5xx_get_instance_private(self);
+   FpiDeviceGoodixTls5xxClass *cls = FPI_DEVICE_GOODIXTLS5XX_GET_CLASS(self);
++  /* LOCAL PATCH: pick the scan geometry from the raw frame size
++   * (raw = 8 + w*h/4*6 + 5). */
++  {
++    guint w = 0, h = 0;
++    if (len == 8 + 132 * 112 / 4 * 6 + 5) { w = 132; h = 112; }
++    else if (len == 8 + 88 * 80 / 4 * 6 + 5) { w = 88; h = 80; }
++    if (w && (w != cls->scan_width || h != cls->scan_height))
++      {
++        fp_info("sensor geometry %ux%u (raw frame %u bytes)", w, h, len);
++        cls->scan_width = w;
++        cls->scan_height = h;
++        g_clear_pointer(&priv->calibration_img, g_free);
++      }
++  }
+   if (!priv->calibration_img)
+     {
+       priv->calibration_img
+           = g_malloc0(cls->scan_height * cls->scan_width * sizeof(GoodixTls5xxPix));
+     }
+-  goodixtls5xx_decode_frame(priv->calibration_img, len, data);
++  {
++    guint32 need = cls->scan_width * cls->scan_height / 4 * 6 + 13;
++    if (len < need)
++      {
++        fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                                             "calibration frame too short (%u < %u)", len, need));
++        return;
++      }
++    goodixtls5xx_decode_frame(priv->calibration_img, need, data);
++  }
+ 
+   fpi_ssm_next_state(ssm);
+ }
+@@ -183,6 +259,16 @@ goodixtls5xx_check_firmware_version(FpDevice *dev, gchar *firmware, gpointer use
+   fpi_ssm_next_state(user_data);
+ }
+ 
++static void
++psk_write_done(FpDevice *dev, gboolean success, gpointer user_data, GError *error)
++{
++  if (error) { fpi_ssm_mark_failed(user_data, error); return; }
++  fpi_ssm_next_state(user_data);
++}
++
++extern guint8 goodix_tls_psk[64];
++extern guint16 goodix_tls_psk_len;
++
+ void
+ goodixtls5xx_check_preset_psk_read(FpDevice *dev, gboolean success, guint32 flags,
+                                    guint8 *psk, guint16 length, gpointer user_data,
+@@ -212,7 +298,14 @@ goodixtls5xx_check_preset_psk_read(FpDevice *dev, gboolean success, guint32 flag
+ 
+   g_autofree gchar *psk_str = data_to_str(psk, length);
+   fp_dbg("Device PSK: 0x%s (flags=0x%08x, len=%u)", psk_str, flags, length);
+-
++  g_printerr("[goodixtls] Device PSK: 0x%s (flags=0x%08x, len=%u)\n", psk_str, flags, length);
++
++  /* PSK is already provisioned (factory digest ba1a8603...d72d43 + all-zero TLS key).
++     On MILAN_ST411SEC_IAP family, APP-mode 0xe0 PSK-write is silently ignored and
++     times out; do NOT send it. Just use all-zero TLS PSK. */
++  goodix_tls_psk[0]=0;
++  memset(goodix_tls_psk, 0, 64);
++  goodix_tls_psk_len = 32;
+   fpi_ssm_next_state(user_data);
+ }
+ 
+@@ -320,63 +413,34 @@ goodixtls5xx_squash_frame_linear(GoodixTls5xxPix *frame, guint8 *squashed,
+  * This produces much better dynamic range than the linear min-max stretch,
+  * especially when a few saturated pixels would otherwise dominate the range.
+  * ---------------------------------------------------------------------- */
++static int
++cmp_pix(const void *a, const void *b)
++{
++  return (int) *(const GoodixTls5xxPix *) a - (int) *(const GoodixTls5xxPix *) b;
++}
++
++/* LOCAL PATCH: exact percentiles.  The old 256-bucket histogram put the whole
++ * residual (spread of a few hundred counts around the bias) into one or two
++ * buckets, so it always fell back to a min/max stretch. */
+ static void
+ goodixtls5xx_squash_frame_percentile(GoodixTls5xxPix *frame, guint8 *squashed,
+                                      guint16 frame_size)
+ {
+-  /* Build histogram of the 16-bit values (bucket into 256 bins) */
+-  guint32 hist[256] = { 0 };
+-  for (int i = 0; i < frame_size; i++)
+-    hist[frame[i] >> 8]++;
+-
+-  /* Find P0.1 (black level) */
+-  guint32 target_lo = (guint32)(frame_size * 1u + 999u) / 1000u; /* ceil(0.1%) */
+-  guint32 count = 0;
+-  int bin_lo = 0;
+-  for (int b = 0; b < 256; b++)
+-    {
+-      count += hist[b];
+-      if (count >= target_lo)
+-        {
+-          bin_lo = b;
+-          break;
+-        }
+-    }
++  GoodixTls5xxPix *sorted = g_memdup2(frame, frame_size * sizeof(GoodixTls5xxPix));
++  qsort(sorted, frame_size, sizeof(GoodixTls5xxPix), cmp_pix);
++  int plo = sorted[frame_size / 200];             /* P0.5 */
++  int phi = sorted[frame_size - 1 - frame_size / 200]; /* P99.5 */
++  g_free(sorted);
+ 
+-  /* Find P99 (white level) */
+-  guint32 target_hi = (guint32)(frame_size * 99u) / 100u;
+-  count = 0;
+-  int bin_hi = 255;
+-  for (int b = 255; b >= 0; b--)
++  if (phi <= plo)
+     {
+-      count += hist[b];
+-      if ((guint32)frame_size - count <= target_hi)
+-        {
+-          bin_hi = b;
+-          break;
+-        }
+-    }
+-
+-  if (bin_hi <= bin_lo)
+-    {
+-      /* Degenerate image - fall back to linear */
+-      goodixtls5xx_squash_frame_linear(frame, squashed, frame_size);
++      memset(squashed, 0, frame_size);
+       return;
+     }
+-
+-  GoodixTls5xxPix plo = (GoodixTls5xxPix)(bin_lo << 8);
+-  GoodixTls5xxPix phi = (GoodixTls5xxPix)(bin_hi << 8);
+-  int range = (int)phi - (int)plo;
+-
+   for (int i = 0; i < frame_size; i++)
+     {
+-      int v = (int)frame[i] - (int)plo;
+-      if (v <= 0)
+-        squashed[i] = 0;
+-      else if (v >= range)
+-        squashed[i] = 255;
+-      else
+-        squashed[i] = (guint8)(v * 255 / range);
++      int v = (int) frame[i] - plo;
++      squashed[i] = (guint8) CLAMP(v * 255 / (phi - plo), 0, 255);
+     }
+ }
+ 
+@@ -431,16 +495,37 @@ goodixtls5xx_unsharp_mask_inplace(guint8 *img, int w, int h)
+ 
+   g_free(blurred);
+ }
++/* LOCAL PATCH: the stock version computed 0xffff - (by - src) in guint16 and
++ * wrapped whenever src > by.  Use a signed difference biased at 0x8000. */
++#define GOODIX_SUBTRACT_BIAS 0x8000
+ static void
+ linear_subtract_inplace(GoodixTls5xxPix *src, GoodixTls5xxPix *by, guint16 len)
+ {
+-  const guint16 max = G_MAXUINT16;
+   for (guint16 n = 0; n != len; ++n)
+     {
+-      src[n] = MAX(0, max - ((max - src[n]) - (max - by[n])));
++      gint32 v = (gint32) src[n] - (gint32) by[n] + GOODIX_SUBTRACT_BIAS;
++      src[n] = (GoodixTls5xxPix) CLAMP(v, 0, G_MAXUINT16);
+     }
+ }
+ 
++/* Standard deviation of the residual (frame - calibration) over the active
++ * area, in raw ADC counts.  No-finger noise measures ~7 on 27c6:5110. */
++static double
++residual_stddev(const GoodixTls5xxPix *res, int w, int h)
++{
++  double sum = 0, sq = 0;
++  int n = 0;
++  for (int y = 2; y < h - 2; y++)
++    for (int x = 2; x < w - 2; x++)
++      {
++        double v = (double) res[y * w + x] - GOODIX_SUBTRACT_BIAS;
++        sum += v; sq += v * v; n++;
++      }
++  if (n == 0) return 0;
++  double m = sum / n;
++  return sqrt(MAX(0.0, sq / n - m * m));
++}
++
+ static void
+ scan_on_read_img(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError *err)
+ {
+@@ -456,7 +541,17 @@ scan_on_read_img(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError
+ 
+   GoodixTls5xxPix *raw_frame
+       = g_malloc0(cls->scan_width * cls->scan_height * sizeof(GoodixTls5xxPix));
+-  goodixtls5xx_decode_frame(raw_frame, len, data);
++  {
++    guint32 need = cls->scan_width * cls->scan_height / 4 * 6 + 13;
++    if (len < need)
++      {
++        g_free(raw_frame);
++        fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                                             "frame too short (%u < %u)", len, need));
++        return;
++      }
++    goodixtls5xx_decode_frame(raw_frame, need, data);
++  }
+   linear_subtract_inplace(raw_frame, priv->calibration_img,
+                           cls->scan_width * cls->scan_height);
+ 
+@@ -519,6 +614,24 @@ scan_on_read_img(FpDevice *dev, guint8 *data, guint16 len, gpointer ssm, GError
+   }
+ #endif /* !NDEBUG */
+ 
++  /* LOCAL PATCH: finger-presence gate on the raw residual, before any
++   * contrast stretch can turn sensor noise into fake ridges. */
++  {
++    double min_sd = 25.0;
++    const char *env = g_getenv("GOODIX_MIN_RESIDUAL_SD");
++    if (env)
++      min_sd = g_ascii_strtod(env, NULL);
++    double sd = residual_stddev(raw_frame, cls->scan_width, cls->scan_height);
++    fp_info("frame residual stddev %.1f (presence threshold %.1f)", sd, min_sd);
++    if (sd < min_sd)
++      {
++        g_free(raw_frame);
++        g_clear_object(&priv->last_image);
++        fpi_ssm_next_state(ssm);
++        return;
++      }
++  }
++
+   guint8 *squashed = g_malloc0(cls->scan_height * cls->scan_width);
+   goodixtls5xx_squash_frame_percentile(raw_frame, squashed,
+                                        cls->scan_height * cls->scan_width);
+@@ -585,9 +698,166 @@ scan_get_img(FpDevice *dev, FpiSsm *ssm)
+   goodix_tls_read_image(dev, scan_on_read_img, ssm);
+ }
+ 
++/* LOCAL PATCH: host-side finger detection by polling.
++ * On the 27c6:5110 / GF_ST411SEC_APP_12118 part (MateBook 14 2021) a finger
++ * LOWERS the per-zone FDT levels reported by FDT_MODE (0x36): measured sum of
++ * the six zones ~2150 idle vs ~1540 with a finger, noise +-5.  The firmware's
++ * FDT_DOWN (0x32) only triggers when the level RISES above the threshold, so
++ * it never fires for a real finger.  Instead poll 0x36 every POLL_MS and
++ * compare the zone sum with a slowly tracked idle level. */
++#define POLL_MS            50
++#define FINGER_DOWN_DELTA  150   /* sum drop that counts as finger present */
++#define FINGER_UP_DELTA    60    /* sum must be back within this of idle */
++#define FINGER_DOWN_HITS   2     /* consecutive samples before capturing */
++
++static int idle_sum = 0;
++static int down_hits = 0;
++static gboolean poll_want_down;
++static FpiSsm *poll_ssm = NULL;
++static GSource *poll_src = NULL;
++
++static void poll_send(FpDevice *dev);
++
++static int
++env_int(const char *name, int def)
++{
++  const char *v = g_getenv(name);
++  return v ? (int) g_ascii_strtoll(v, NULL, 0) : def;
++}
++
++static void
++poll_timeout_cb(FpDevice *dev, gpointer user_data)
++{
++  poll_src = NULL;
++  poll_send(dev);
++}
++
++static void
++poll_finish(FpDevice *dev, GError *error)
++{
++  FpiSsm *ssm = poll_ssm;
++  poll_ssm = NULL;
++  if (poll_src)
++    {
++      g_source_destroy(poll_src);
++      poll_src = NULL;
++    }
++  if (!ssm)
++    return;
++  if (error)
++    fpi_ssm_mark_failed(ssm, error);
++  else
++    fpi_ssm_next_state(ssm);
++}
++
++static void
++poll_reply_cb(FpDevice *dev, guint8 *data, guint16 len, gpointer user_data, GError *err)
++{
++  if (!poll_ssm)
++    {
++      g_clear_error(&err);
++      return;
++    }
++  if (err)
++    {
++      poll_finish(dev, err);
++      return;
++    }
++  if (fpi_device_action_is_cancelled(dev))
++    {
++      poll_finish(dev, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                                           "Operation was cancelled"));
++      return;
++    }
++  if (!data || len < 16)
++    {
++      poll_src = fpi_device_add_timeout(dev, POLL_MS, poll_timeout_cb, NULL, NULL);
++      return;
++    }
++
++  int sum = 0;
++  for (int z = 0; z < 6; z++)
++    sum += data[4 + 2 * z] | (data[5 + 2 * z] << 8);
++
++  int down_delta = env_int("GOODIX_FINGER_DOWN_DELTA", FINGER_DOWN_DELTA);
++  int up_delta = env_int("GOODIX_FINGER_UP_DELTA", FINGER_UP_DELTA);
++
++  /* track the idle level while nothing touches the sensor */
++  if (idle_sum == 0)
++    idle_sum = sum;
++  else if (sum > idle_sum - up_delta)
++    idle_sum = (idle_sum * 7 + sum) / 8;
++  if (sum > idle_sum)
++    idle_sum = sum;
++
++  gboolean finger = sum < idle_sum - down_delta;
++  gboolean lifted = sum > idle_sum - up_delta;
++
++  fp_dbg("finger poll: sum=%d idle=%d -> %s", sum, idle_sum,
++         finger ? "finger" : (lifted ? "none" : "partial"));
++
++  if (poll_want_down)
++    {
++      down_hits = finger ? down_hits + 1 : 0;
++      if (down_hits >= FINGER_DOWN_HITS)
++        {
++          down_hits = 0;
++          poll_finish(dev, NULL);
++          return;
++        }
++    }
++  else if (lifted)
++    {
++      poll_finish(dev, NULL);
++      return;
++    }
++  poll_src = fpi_device_add_timeout(dev, POLL_MS, poll_timeout_cb, NULL, NULL);
++}
++
++static void
++poll_send(FpDevice *dev)
++{
++  FpiDeviceGoodixTls5xxClass *cls = FPI_DEVICE_GOODIXTLS5XX_GET_CLASS(dev);
++  GoodixTls5xxMcuConfig cfg = cls->get_mcu_cfg();
++  goodix_send_mcu_switch_to_fdt_mode(dev, cfg.data, cfg.data_len, cfg.free_fn,
++                                     poll_reply_cb, NULL);
++}
++
++static void
++poll_finger(FpDevice *dev, FpiSsm *ssm, gboolean want_down)
++{
++  poll_ssm = ssm;
++  poll_want_down = want_down;
++  down_hits = 0;
++  poll_send(dev);
++}
++
++/* called from dev_cancel */
++static gboolean
++poll_cancel(FpDevice *dev)
++{
++  if (!poll_ssm)
++    return FALSE;
++  if (poll_src)
++    {
++      /* no command in flight: fail right away */
++      poll_finish(dev, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                                           "Operation was cancelled"));
++      return TRUE;
++    }
++  return FALSE; /* command in flight: goodix_cancel_pending() fails it */
++}
++
+ static void
+ scan_run_state(FpiSsm *ssm, FpDevice *dev)
+ {
++  /* LOCAL PATCH: honour cancellation between commands. */
++  if (fpi_device_action_is_cancelled(dev))
++    {
++      fpi_ssm_mark_failed(ssm, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                                                   "Operation was cancelled"));
++      return;
++    }
+   switch (fpi_ssm_get_cur_state(ssm))
+     {
+     case SCAN_STAGE_QUERY_MCU:
+@@ -601,7 +871,10 @@ scan_run_state(FpiSsm *ssm, FpDevice *dev)
+       do_calibration(dev, ssm);
+       break;
+     case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
+-      send_switch_mode(dev, ssm, goodix_send_mcu_switch_to_fdt_down);
++      if (g_getenv("GOODIX_FIRMWARE_FDT"))
++        send_switch_mode(dev, ssm, goodix_send_mcu_switch_to_fdt_down);
++      else
++        poll_finger(dev, ssm, TRUE);
+       break;
+ 
+     case SCAN_STAGE_GET_IMG:
+@@ -618,24 +891,9 @@ scan_run_state(FpiSsm *ssm, FpDevice *dev)
+           fpi_device_goodixtls5xx_get_instance_private (self);
+ 
+         if (priv->last_scan)
+-          {
+-            /* Fire-and-forget: send FDT_UP but don't wait for the
+-             * ACK/NOTIF. The original FpImageDevice driver's deactivation
+-             * called goodix_reset_state() before the response arrived,
+-             * then immediately started re-activation.  Reproduce that
+-             * sequence so the pcap replay matches. */
+-            FpiDeviceGoodixTls5xxClass *cls =
+-              FPI_DEVICE_GOODIXTLS5XX_GET_CLASS (dev);
+-            GoodixTls5xxMcuConfig cfg = cls->get_mcu_cfg ();
+-            goodix_send_mcu_switch_to_fdt_up (dev, cfg.data, cfg.data_len,
+-                                              cfg.free_fn, NULL, NULL);
+-            goodix_reset_state (dev);
+-            fpi_ssm_next_state (ssm);
+-          }
++          fpi_ssm_next_state (ssm);      /* don't wait for the lift */
+         else
+-          {
+-            send_switch_mode (dev, ssm, goodix_send_mcu_switch_to_fdt_up);
+-          }
++          poll_finger (dev, ssm, FALSE); /* wait until the finger is lifted */
+         break;
+       }
+ 
+@@ -746,7 +1004,7 @@ goodixtls5xx_init_tls(FpDevice *dev, FpiSsm *ssm)
+ 
+ /* ---- SIGFM vfunc implementations ---- */
+ 
+-#define GOODIX_SIGFM_THRESHOLD    7
++#define GOODIX_SIGFM_THRESHOLD    10  /* LOCAL PATCH: was 7; impostor max 4, genuine median 42 on 27c6:5110 */
+ #define GOODIX_SIGFM_MIN_KEYPOINTS 25
+ 
+ typedef struct
+@@ -1327,6 +1585,17 @@ dev_verify_identify (FpDevice *dev)
+   fpi_ssm_start (priv->task_ssm, verify_ssm_done);
+ }
+ 
++/* LOCAL PATCH: without a cancel handler an enroll/verify that is waiting for
++ * a finger (FDT_DOWN has no timeout) can never be cancelled, so fprintd keeps
++ * the device claimed forever once its client goes away. */
++static void
++dev_cancel (FpDevice *dev)
++{
++  fp_dbg ("cancel requested");
++  if (!poll_cancel (dev))
++    goodix_cancel_pending (dev);
++}
++
+ /* ---- GObject class init ---- */
+ 
+ void
+@@ -1343,6 +1612,7 @@ fpi_device_goodixtls5xx_class_init(FpiDeviceGoodixTls5xxClass *self)
+ 
+   dev_cls->open     = dev_open;
+   dev_cls->close    = dev_close;
++  dev_cls->cancel   = dev_cancel;
+   dev_cls->enroll   = dev_enroll;
+   dev_cls->verify   = dev_verify_identify;
+   dev_cls->identify = dev_verify_identify;
+diff --git a/libfprint/drivers/goodixtls/goodixtls.c b/libfprint/drivers/goodixtls/goodixtls.c
+index 2317aa6..517e7a6 100644
+--- a/libfprint/drivers/goodixtls/goodixtls.c
++++ b/libfprint/drivers/goodixtls/goodixtls.c
+@@ -1,270 +1,275 @@
+-/*
+- * Goodix Tls driver for libfprint
+- *
+- * Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
+- * Copyright (C) 2021 Matthieu CHARETTE <matthieu.charette@gmail.com>
+- * Copyright (C) 2021 Natasha England-Elbro <ashenglandelbro@protonmail.com>
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+- */
+-
+-/*
+- * Community credits — Goodix TLS (51xx MOH) driver
+- *
+- * This driver builds on years of reverse-engineering by the
+- * goodix-fp-linux-dev community (https://github.com/goodix-fp-linux-dev):
+- *
+- *   Matthieu Charette (@mpi3d)       — protocol RE lead, goodix-fp-dump
+- *   Thomas Lambertz (@tlambertz)      — TLS-over-USB discovery, PSK auth
+- *   Alexander Meiler (@delanodev)     — early protocol RE, first images
+- *   Natasha England-Elbro (@0x00002a) — first libfprint driver, SIGFM, AUR
+- *   @gulp                             — 5117 support, PR #32
+- *   @egormanga                        — project maintenance, code review
+- *   @rootd, @EliaGeretto, @mincrmatt12 — additional contributions
+- *
+- * Upstream guidance: Benjamin Berg (@benzea), Bastien Nocera (@hadess).
+- */
+-
+-#include <gio/gio.h>
+-#include <glib.h>
+-#include <gnutls/gnutls.h>
++/* OpenSSL transport for Goodix TLS fingerprint sensors.
++   Replaces the GnuTLS transport: GnuTLS hard-caps TLS records at 16384
++   (GNUTLS_E_RECORD_OVERFLOW), but Goodix sends a ~22 KiB image in ONE record.
++   Same public API as the GnuTLS version. PSK + TLS1.2 + PSK-AES128-GCM-SHA256. */
+ #include <string.h>
++#include <gio/gio.h>
++#include <openssl/ssl.h>
++#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/kdf.h>
++#include <openssl/core_names.h>
+ 
+ #include "fpi-log.h"
+ #include "goodixtls.h"
+ 
+-/* TLS 1.2, DHE-PSK only — matches GF511 firmware expectations */
+-#define GOODIX_TLS_PRIORITY "NORMAL:-VERS-ALL:+VERS-TLS1.2:-KX-ALL:+DHE-PSK:+PSK"
+-
+-/* Under FP_DEVICE_EMULATION: use PSK-only (no DHE) so that no ephemeral
+- * DH private key is generated.  Combined with a fixed server random this
+- * makes the TLS handshake fully deterministic for umockdev pcap replay. */
+-#define GOODIX_TLS_PRIORITY_EMULATED \
+-  "NORMAL:-VERS-ALL:+VERS-TLS1.2:-KX-ALL:+PSK"
+-
+-/* TLS session PSK: the symmetric key for the GnuTLS PSK-DHE TLS 1.2
+- * handshake between the host (server) and sensor firmware (client).
+- *
+- * This is the all-zeros "factory default" PSK.  The sensor must have
+- * been provisioned with this key (via goodix-fp-dump or equivalent)
+- * for TLS to succeed. */
+-static const guint8 goodix_tls_psk[32] = { 0 };
+-
+-/* Fixed server random used under FP_DEVICE_EMULATION to make the
+- * ServerHello deterministic for pcap record/replay. */
+-static const guint8 emulated_server_random[32] = {
+-  0x54, 0x45, 0x53, 0x54, 0x00, 0x01, 0x02, 0x03,
+-  0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+-  0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
+-  0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+-};
+-
+-
+-/* -------------------------------------------------------------------------- */
+-/* GnuTLS transport callbacks (in-memory buffers, no sockets/threads)         */
+-/* -------------------------------------------------------------------------- */
+-
+-static ssize_t
+-tls_pull_func(gnutls_transport_ptr_t ptr, void *buf, size_t len)
+-{
+-  GoodixTlsServer *self = ptr;
+-
+-  if (self->in_buf->len == 0)
+-    {
+-      gnutls_transport_set_errno(self->session, EAGAIN);
+-      return -1;
+-    }
+-
+-  gsize to_copy = MIN(len, (gsize)self->in_buf->len);
++#define GOODIX_TLS_CIPHERSUITE "PSK-AES128-GCM-SHA256"
+ 
+-  memcpy(buf, self->in_buf->data, to_copy);
+-  g_byte_array_remove_range(self->in_buf, 0, to_copy);
+-  return (ssize_t)to_copy;
+-}
++guint8 goodix_tls_psk[64];
++guint16 goodix_tls_psk_len = 32;
+ 
+-static ssize_t
+-tls_push_func(gnutls_transport_ptr_t ptr, const void *buf, size_t len)
++/* ------------------------------------------------------------------ PSK */
++static unsigned int
++psk_server_cb(SSL *ssl, const char *identity, unsigned char *psk,
++              unsigned int max_psk_len)
+ {
+-  GoodixTlsServer *self = ptr;
+-
+-  g_byte_array_append(self->out_buf, buf, len);
+-  return (ssize_t)len;
++  (void) ssl; (void) identity;
++  unsigned int n = goodix_tls_psk_len;
++  if (n > max_psk_len) n = max_psk_len;
++  memcpy(psk, goodix_tls_psk, n);
++  return n;
+ }
+ 
+-/* -------------------------------------------------------------------------- */
+-/* PSK callback                                                                */
+-/* -------------------------------------------------------------------------- */
+-
+-static int
+-tls_psk_server_cb(gnutls_session_t session, const char *username, gnutls_datum_t *key)
++/* flush everything OpenSSL wants to send into out_buf */
++static void
++flush_out(GoodixTlsServer *self)
+ {
+-  key->data = gnutls_malloc(sizeof(goodix_tls_psk));
+-  if (!key->data)
+-    return GNUTLS_E_MEMORY_ERROR;
+-
+-  memcpy(key->data, goodix_tls_psk, sizeof(goodix_tls_psk));
+-  key->size = sizeof(goodix_tls_psk);
+-  return 0;
++  guint8 tmp[16384];
++  int n;
++  while ((n = BIO_read(SSL_get_wbio(self->session), tmp, sizeof(tmp))) > 0)
++    g_byte_array_append(self->out_buf, tmp, n);
+ }
+ 
+-/* -------------------------------------------------------------------------- */
+-/* Public API                                                                  */
+-/* -------------------------------------------------------------------------- */
+-
++/* ------------------------------------------------------------------ init */
+ gboolean
+ goodix_tls_server_init(GoodixTlsServer *self, GError **error)
+ {
+-  int r;
+-  gboolean emulation = g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0;
+-  const char *priority = emulation ? GOODIX_TLS_PRIORITY_EMULATED
+-                                   : GOODIX_TLS_PRIORITY;
+-
+   self->in_buf = g_byte_array_new();
+   self->out_buf = g_byte_array_new();
+   self->handshake_done = FALSE;
+ 
+-  r = gnutls_psk_allocate_server_credentials(&self->creds);
+-  if (r < 0)
+-    {
+-      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+-                  "gnutls_psk_allocate_server_credentials: %s", gnutls_strerror(r));
+-      return FALSE;
+-    }
++  SSL_library_init();
+ 
+-  gnutls_psk_set_server_credentials_function(self->creds, tls_psk_server_cb);
++  self->ctx = SSL_CTX_new(TLS_server_method());
++  if (!self->ctx) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "SSL_CTX_new"); return FALSE; }
+ 
+-  r = gnutls_init(&self->session, GNUTLS_SERVER | GNUTLS_NONBLOCK);
+-  if (r < 0)
+-    {
+-      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "gnutls_init: %s",
+-                  gnutls_strerror(r));
+-      gnutls_psk_free_server_credentials(self->creds);
+-      return FALSE;
+-    }
++  SSL_CTX_set_min_proto_version(self->ctx, TLS1_2_VERSION);
++  SSL_CTX_set_max_proto_version(self->ctx, TLS1_2_VERSION);
++  SSL_CTX_use_psk_identity_hint(self->ctx, "Client_identity");
++  SSL_CTX_set_psk_server_callback(self->ctx, psk_server_cb);
++  SSL_CTX_set_cipher_list(self->ctx, GOODIX_TLS_CIPHERSUITE);
+ 
+-  r = gnutls_priority_set_direct(self->session, priority, NULL);
+-  if (r < 0)
+-    {
+-      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "gnutls_priority_set_direct: %s",
+-                  gnutls_strerror(r));
+-      gnutls_deinit(self->session);
+-      gnutls_psk_free_server_credentials(self->creds);
+-      return FALSE;
+-    }
++  self->session = SSL_new(self->ctx);
++  if (!self->session) { g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "SSL_new"); return FALSE; }
+ 
+-  gnutls_credentials_set(self->session, GNUTLS_CRD_PSK, self->creds);
++  BIO *rbio = BIO_new(BIO_s_mem());
++  BIO *wbio = BIO_new(BIO_s_mem());
++  BIO_set_mem_eof_return(rbio, -1);
++  SSL_set_bio(self->session, rbio, wbio);
++  SSL_set_accept_state(self->session);
++  SSL_set_read_ahead(self->session, 1);
++
++  fp_dbg("OpenSSL TLS server initialised (PSK-AES128-GCM-SHA256, TLS1.2)");
++  return TRUE;
++}
+ 
+-  /* Under emulation, fix the server random so the ServerHello is
+-   * byte-identical across record and replay runs.  The remaining
+-   * random bytes (session_id, etc.) are made deterministic by the
+-   * getrandom-seed LD_PRELOAD shim loaded by tests/meson.build. */
+-  if (emulation)
+-    {
+-      gnutls_datum_t rand_datum = {
+-        .data = (unsigned char *) emulated_server_random,
+-        .size = sizeof (emulated_server_random),
+-      };
+-      gnutls_handshake_set_random (self->session, &rand_datum);
+-      fp_dbg ("FP_DEVICE_EMULATION: using deterministic TLS (PSK-only, "
+-              "fixed server random)");
+-    }
+ 
+-  gnutls_transport_set_ptr(self->session, self);
+-  gnutls_transport_set_push_function(self->session, tls_push_func);
+-  gnutls_transport_set_pull_function(self->session, tls_pull_func);
++/* ------------------------------------------------- manual record layer
++ * The sensor sends the fingerprint image as ONE TLS 1.2 application-data
++ * record of ~22 KiB, which violates the 16 KiB+overhead limit enforced by
++ * both GnuTLS (-417) and OpenSSL (ENCRYPTED_LENGTH_TOO_LONG).  After the
++ * handshake (done by OpenSSL) we therefore derive the record keys ourselves
++ * (TLS1.2 PRF-SHA256 over the master secret) and decrypt AES-128-GCM records
++ * from the sensor (= TLS client) without any size limit. */
+ 
+-  fp_dbg("GnuTLS TLS server initialised");
++static gboolean
++derive_client_keys(GoodixTlsServer *self)
++{
++  SSL_SESSION *sess = SSL_get_session(self->session);
++  guint8 master[48], cr[32], sr[32], seed[13 + 64], kb[40];
++  size_t mlen;
++
++  if (!sess) return FALSE;
++  mlen = SSL_SESSION_get_master_key(sess, master, sizeof(master));
++  if (mlen != 48) return FALSE;
++  if (SSL_get_client_random(self->session, cr, 32) != 32) return FALSE;
++  if (SSL_get_server_random(self->session, sr, 32) != 32) return FALSE;
++
++  memcpy(seed, "key expansion", 13);
++  memcpy(seed + 13, sr, 32);
++  memcpy(seed + 45, cr, 32);
++
++  EVP_KDF *kdf = EVP_KDF_fetch(NULL, "TLS1-PRF", NULL);
++  if (!kdf) return FALSE;
++  EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(kdf);
++  EVP_KDF_free(kdf);
++  if (!kctx) return FALSE;
++  OSSL_PARAM params[4] = {
++    OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *) "SHA256", 0),
++    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SECRET, master, mlen),
++    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SEED, seed, sizeof(seed)),
++    OSSL_PARAM_construct_end(),
++  };
++  int ok = EVP_KDF_derive(kctx, kb, sizeof(kb), params);
++  EVP_KDF_CTX_free(kctx);
++  if (ok <= 0) return FALSE;
++
++  /* AES-128-GCM key block: client_key[16] server_key[16] client_iv[4] server_iv[4] */
++  memcpy(self->client_key, kb, 16);
++  memcpy(self->client_salt, kb + 32, 4);
++  self->read_seq = 1; /* seq 0 under the new keys was the client Finished */
++  OPENSSL_cleanse(master, sizeof(master));
++  OPENSSL_cleanse(kb, sizeof(kb));
+   return TRUE;
+ }
+ 
+-/*
+- * goodix_tls_client_write: feed encrypted bytes from the sensor into the
+- * TLS engine.  If the handshake is not yet complete, advance it.
+- */
++static int
++gcm_open(GoodixTlsServer *self, guint64 seq, guint8 type, const guint8 *rec,
++         guint32 rec_len, guint8 *out)
++{
++  /* rec = explicit_nonce[8] | ciphertext | tag[16] */
++  if (rec_len < 8 + 16) return -1;
++  guint32 plen = rec_len - 8 - 16;
++  guint8 nonce[12], aad[13];
++  int outl = 0, fl = 0, ok;
++
++  memcpy(nonce, self->client_salt, 4);
++  memcpy(nonce + 4, rec, 8);
++  for (int i = 0; i < 8; i++) aad[i] = (seq >> (56 - 8 * i)) & 0xff;
++  aad[8] = type; aad[9] = 0x03; aad[10] = 0x03;
++  aad[11] = plen >> 8; aad[12] = plen & 0xff;
++
++  EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
++  ok = EVP_DecryptInit_ex(c, EVP_aes_128_gcm(), NULL, NULL, NULL)
++    && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, 12, NULL)
++    && EVP_DecryptInit_ex(c, NULL, NULL, self->client_key, nonce)
++    && EVP_DecryptUpdate(c, NULL, &outl, aad, 13)
++    && EVP_DecryptUpdate(c, out, &outl, rec + 8, plen)
++    && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *) (rec + 8 + plen))
++    && EVP_DecryptFinal_ex(c, out + outl, &fl) > 0;
++  EVP_CIPHER_CTX_free(c);
++  return ok ? (int) plen : -1;
++}
++
++/* ------------------------------------------------------------ client write */
+ int
+ goodix_tls_client_write(GoodixTlsServer *self, guint8 *data, guint16 length)
+ {
+-  g_byte_array_append(self->in_buf, data, length);
+-
+-  if (!self->handshake_done)
+-    {
+-      int r;
+-
+-      do
+-        r = gnutls_handshake(self->session);
+-      while (r == GNUTLS_E_INTERRUPTED);
+-
+-      if (r == 0)
+-        {
+-          self->handshake_done = TRUE;
+-          fp_dbg("GnuTLS handshake complete");
+-        }
+-      else if (r != GNUTLS_E_AGAIN)
+-        {
+-          fp_err("gnutls_handshake error: %s", gnutls_strerror(r));
+-          return -1;
+-        }
++  if (length == 0) return 0;
++  if (data) {
++    guint8 t = data[0];
++    if (!self->handshake_done && !(t==0x14||t==0x15||t==0x16||t==0x17)) return length;
++  }
++  if (self->handshake_done) {
++    /* post-handshake: bypass OpenSSL record layer (size limit) */
++    g_byte_array_append(self->in_buf, data, length);
++    return length;
++  }
++  BIO_write(SSL_get_rbio(self->session), data, length);
++
++  if (!self->handshake_done) {
++    int r = SSL_accept(self->session);
++    flush_out(self);
++    if (r == 1) {
++      self->handshake_done = TRUE;
++      g_byte_array_set_size(self->in_buf, 0);
++      if (!derive_client_keys(self)) { fp_err("TLS key derivation failed"); return -1; }
++      if (BIO_ctrl_pending(SSL_get_rbio(self->session)) > 0 || SSL_has_pending(self->session))
++        fp_warn("TLS: data pending inside OpenSSL after handshake (ignored)");
++      fp_dbg("OpenSSL handshake complete, manual record layer armed (%s)",
++             SSL_get_cipher_name(self->session));
+     }
+-
++    else {
++      int err = SSL_get_error(self->session, r);
++      if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
++        unsigned long e = ERR_get_error();
++        char msg[256]; ERR_error_string_n(e, msg, sizeof(msg));
++        fp_err("SSL_accept error %d: %s", err, msg);
++        return -1;
++      }
++    }
++  }
++  flush_out(self);
+   return length;
+ }
+ 
+-/*
+- * goodix_tls_client_read: drain TLS-engine output that should be sent to the
+- * sensor (handshake messages or encrypted application data).
+- */
++/* ------------------------------------------------------------ client read */
+ int
+ goodix_tls_client_read(GoodixTlsServer *self, guint8 *data, guint16 length)
+ {
+-  guint16 to_copy = (guint16)MIN((guint)length, self->out_buf->len);
+-
+-  if (to_copy == 0)
+-    return 0;
+-
++  guint16 to_copy = (guint16) MIN((guint)length, self->out_buf->len);
++  if (to_copy == 0) return 0;
+   memcpy(data, self->out_buf->data, to_copy);
+   g_byte_array_remove_range(self->out_buf, 0, to_copy);
+   return to_copy;
+ }
+ 
+-/*
+- * goodix_tls_server_read: decrypt one application-data record from the sensor.
+- * The caller must have already fed the encrypted bytes via goodix_tls_client_write().
+- */
++/* ------------------------------------------------------------ server read */
+ int
+ goodix_tls_server_read(GoodixTlsServer *self, guint8 *data, guint32 length,
+                        GError **error)
+ {
+-  int r = gnutls_record_recv(self->session, data, length);
+-
+-  if (r < 0)
+-    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "gnutls_record_recv: %s",
+-                gnutls_strerror(r));
+-  return r;
++  if (!self->handshake_done) {
++    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "TLS read before handshake");
++    return -1;
++  }
++  for (;;) {
++    GByteArray *b = self->in_buf;
++    if (b->len < 5) return 0;
++    guint8 type = b->data[0];
++    guint32 rlen = (b->data[3] << 8) | b->data[4];
++    if (b->data[1] != 0x03 || b->data[2] != 0x03) {
++      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                  "TLS: bad record header %02x %02x %02x", b->data[0], b->data[1], b->data[2]);
++      g_byte_array_set_size(b, 0);
++      return -1;
++    }
++    if (b->len < 5 + rlen) return 0; /* incomplete */
++
++    guint8 *plain = g_malloc(rlen ? rlen : 1);
++    int n = -1;
++    guint64 used = 0;
++    for (guint64 s = self->read_seq; s < self->read_seq + 16 && n < 0; s++) {
++      n = gcm_open(self, s, type, b->data + 5, rlen, plain);
++      used = s;
++    }
++    g_byte_array_remove_range(b, 0, 5 + rlen);
++    if (n < 0) {
++      g_free(plain);
++      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                  "TLS: record (type %u, len %u) failed to authenticate", type, rlen);
++      return -1;
++    }
++    if (used != self->read_seq)
++      fp_warn("TLS: record seq resynced %" G_GUINT64_FORMAT " -> %" G_GUINT64_FORMAT,
++              self->read_seq, used);
++    self->read_seq = used + 1;
++
++    if (type == 0x17) {
++      fp_dbg("TLS: decrypted application record seq=%" G_GUINT64_FORMAT " len=%d", used, n);
++      if ((guint32) n > length) n = length;
++      memcpy(data, plain, n);
++      g_free(plain);
++      return n;
++    }
++    if (type == 0x15) {
++      fp_warn("TLS: alert from sensor: level %u desc %u", n > 0 ? plain[0] : 0, n > 1 ? plain[1] : 0);
++      g_free(plain);
++      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "TLS alert from sensor");
++      return -1;
++    }
++    g_free(plain); /* ignore other record types */
++  }
+ }
+ 
++/* --------------------------------------------------------------- deinit */
+ gboolean
+ goodix_tls_server_deinit(GoodixTlsServer *self, GError **error)
+ {
+-  if (self->handshake_done)
+-    gnutls_bye(self->session, GNUTLS_SHUT_WR);
+-
+-  gnutls_deinit(self->session);
+-  gnutls_psk_free_server_credentials(self->creds);
+-
+-  g_byte_array_unref(self->in_buf);
+-  g_byte_array_unref(self->out_buf);
+-
++  (void) error;
++  if (self->session) { SSL_shutdown(self->session); SSL_free(self->session); self->session = NULL; }
++  if (self->ctx) { SSL_CTX_free(self->ctx); self->ctx = NULL; }
++  if (self->in_buf) { g_byte_array_unref(self->in_buf); self->in_buf = NULL; }
++  if (self->out_buf) { g_byte_array_unref(self->out_buf); self->out_buf = NULL; }
+   return TRUE;
+ }
+diff --git a/libfprint/drivers/goodixtls/goodixtls.h b/libfprint/drivers/goodixtls/goodixtls.h
+index 36d51a2..fc1830c 100644
+--- a/libfprint/drivers/goodixtls/goodixtls.h
++++ b/libfprint/drivers/goodixtls/goodixtls.h
+@@ -23,7 +23,7 @@
+ #pragma once
+ 
+ #include <glib.h>
+-#include <gnutls/gnutls.h>
++#include <openssl/ssl.h>
+ 
+ struct _GoodixTlsServer;
+ 
+@@ -45,13 +45,18 @@ typedef struct _GoodixTlsServer
+ {
+   gpointer user_data; /* passed to all callbacks */
+ 
+-  gnutls_session_t session;
+-  gnutls_psk_server_credentials_t creds;
++  SSL *session;
++  SSL_CTX *ctx;
+ 
+   GByteArray *in_buf;  /* encrypted bytes sensor → TLS engine  */
+   GByteArray *out_buf; /* encrypted bytes TLS engine → sensor  */
+ 
+   gboolean handshake_done;
++
++  /* manual post-handshake record layer (sensor -> host) */
++  guint8 client_key[16];
++  guint8 client_salt[4];
++  guint64 read_seq;
+ } GoodixTlsServer;
+ 
+ /**
+diff --git a/meson.build b/meson.build
+index a9c85cb..f569727 100644
+--- a/meson.build
++++ b/meson.build
+@@ -279,6 +279,8 @@ foreach i : driver_helpers
+         if get_option('goodixtls').disabled()
+             error('goodixtls511 driver requested but -Dgoodixtls=disabled')
+         endif
++        openssl_goodix_dep = dependency('openssl', required: true)
++        optional_deps += openssl_goodix_dep
+         gnutls_goodix_dep = dependency('gnutls', version: '>= 3.6.0',
+                                        required: get_option('goodixtls'))
+         if not gnutls_goodix_dep.found()

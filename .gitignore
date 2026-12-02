@@ -1,0 +1,12 @@
+# binaries / backups
+*.so*
+*.old
+*.pkg.tar.*
+# biometric data: never commit fingerprint images or dumps
+*.bin
+*.pgm
+*.png
+ds/
+dump/
+*.keylog
+tools/eval/ev
