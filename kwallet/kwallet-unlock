@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+# goodix-fingerprint – start ksecretd (the KWallet 6 Secret Service daemon)
+# with a pre-derived wallet key.
+#
+# Normal use (called by the root PAM helper, already running as the user):
+#   kwallet-unlock <socket path> <pid file>   # 56-byte key on stdin
+#
+# The helper is started before the Plasma session is fully up. It hands the
+# key to ksecretd, waits for the user's D-Bus session bus, then forwards the
+# session environment to ksecretd over its Unix socket – exactly like
+# /usr/lib/pam_kwallet_init does for a password login.
+#
+# It can also validate a derived key without touching the real wallet:
+#   kwallet-unlock --check <kwalletd dir> <key file>
+# Returns 0 if the key opens the wallet copy, 1 if the wallet stays locked,
+# 2 if the check itself failed.
+#
+# Part of https://github.com/anditv21/matebook-goodix-5110-fingerprint
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+KWALLETD = "/usr/bin/ksecretd"
+BUSCTL = "/usr/bin/busctl"
+SYSTEMCTL = "/usr/bin/systemctl"
+SOCKET_NAME = "goodix-wallet.socket"
+KEY_SIZE = 56
+
+
+def log(message):
+    """Write a small log into the user's state directory (best effort)."""
+    try:
+        state = os.path.join(
+            os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+            "goodix-fingerprint",
+        )
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, "kwallet.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+
+
+def cleanup(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def start_ksecretd(key, env, sockpath, stderr=None):
+    """Create the environment socket and exec ksecretd with the wallet key."""
+    cleanup(sockpath)
+    read_fd, write_fd = os.pipe()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(sockpath)
+        os.chmod(sockpath, 0o600)
+        listener.listen(1)
+        proc = subprocess.Popen(
+            [KWALLETD, "--pam-login", str(read_fd), str(listener.fileno())],
+            pass_fds=(read_fd, listener.fileno()),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL if stderr is None else stderr,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        log("could not start ksecretd: %s" % exc)
+        cleanup(sockpath)
+        os.close(read_fd)
+        os.close(write_fd)
+        listener.close()
+        return None
+
+    os.close(read_fd)
+    try:
+        os.write(write_fd, key)
+    except OSError as exc:
+        log("could not pass wallet key to ksecretd: %s" % exc)
+        proc.terminate()
+        listener.close()
+        return None
+    finally:
+        os.close(write_fd)
+
+    # The listener fd lives on in ksecretd; the path stays for the client.
+    listener.close()
+    return proc
+
+
+def minimal_env(sockpath):
+    env = {
+        key: os.environ[key]
+        for key in ("HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "PATH", "LANG")
+        if key in os.environ
+    }
+    # ksecretd only accepts --pam-login while this variable is present.
+    env["PAM_KWALLET5_LOGIN"] = sockpath
+    # We may start before the compositor is up. Wallet opening needs no GUI.
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    # ksecretd must not touch the bus before it receives the session env.
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    return env
+
+
+def session_env(runtime, sockpath):
+    """Build the environment that pam_kwallet_init would forward."""
+    env = minimal_env(sockpath)
+    bus = "unix:path=" + os.path.join(runtime, "bus")
+    env["DBUS_SESSION_BUS_ADDRESS"] = bus
+    try:
+        out = subprocess.run(
+            [SYSTEMCTL, "--user", "show-environment"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        for line in out.stdout.splitlines():
+            if "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            if not name or name.startswith("PAM_") or "\n" in value:
+                continue
+            env[name] = value
+    except (OSError, subprocess.SubprocessError):
+        pass
+    env["DBUS_SESSION_BUS_ADDRESS"] = bus
+    env["PAM_KWALLET5_LOGIN"] = sockpath
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def send_env(sockpath, env):
+    payload = b"".join(
+        ("%s=%s\n" % (name, value)).encode("utf-8", "surrogateescape")
+        for name, value in env.items()
+        if name and "\n" not in name and "\n" not in value
+    )
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(10)
+    conn.connect(sockpath)
+    conn.sendall(payload)
+    conn.shutdown(socket.SHUT_WR)
+    conn.close()
+    cleanup(sockpath)
+
+
+def wait_for_bus(runtime, timeout=60):
+    bus = os.path.join(runtime, "bus")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(1)
+            probe.connect(bus)
+            probe.close()
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def wallet_locked(env):
+    """Return True/False for the session's kdewallet, or None on error."""
+    try:
+        out = subprocess.run(
+            [
+                BUSCTL,
+                "--user",
+                "get-property",
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets/collection/kdewallet",
+                "org.freedesktop.Secret.Collection",
+                "Locked",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    words = out.stdout.strip().split()
+    if not words:
+        return None
+    return words[-1] != "false"
+
+
+def write_pidfile(path, pid):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(str(pid) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        cleanup(tmp)
+
+
+def run(sockpath, pidfile):
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not runtime:
+        log("XDG_RUNTIME_DIR is not set")
+        return 1
+
+    key = sys.stdin.buffer.read(KEY_SIZE)
+    if len(key) != KEY_SIZE:
+        log("wallet key has %d bytes instead of %d" % (len(key), KEY_SIZE))
+        return 1
+
+    # Start ksecretd first so it is already waiting when the bus appears.
+    proc = start_ksecretd(key, minimal_env(sockpath), sockpath)
+    del key
+    if proc is None:
+        return 1
+    write_pidfile(pidfile, proc.pid)
+
+    if not wait_for_bus(runtime):
+        log("session bus did not appear within 60 s")
+        proc.terminate()
+        cleanup(pidfile)
+        cleanup(sockpath)
+        return 1
+
+    env = session_env(runtime, sockpath)
+    try:
+        send_env(sockpath, env)
+    except OSError as exc:
+        log("could not hand the session environment to ksecretd: %s" % exc)
+        proc.terminate()
+        cleanup(pidfile)
+        cleanup(sockpath)
+        return 1
+
+    # Give ksecretd a moment, then report whether the wallet really opened.
+    locked = None
+    for _ in range(20):
+        if proc.poll() is not None:
+            break
+        locked = wallet_locked(env)
+        if locked is not None:
+            break
+        time.sleep(0.15)
+
+    if proc.poll() is not None:
+        log("ksecretd exited with status %s" % proc.returncode)
+        cleanup(pidfile)
+        return 1
+    if locked:
+        log("ksecretd is running but the wallet is still locked")
+    else:
+        log("started ksecretd (pid %d), wallet unlocked" % proc.pid)
+    return 0
+
+
+def check_inner(home):
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    keyfile = os.environ.get("GOODIX_WALLET_KEYFILE", "")
+    if not runtime or not keyfile:
+        return 2
+    try:
+        with open(keyfile, "rb") as f:
+            key = f.read(KEY_SIZE)
+    except OSError:
+        return 2
+    if len(key) != KEY_SIZE:
+        return 2
+
+    sockpath = os.path.join(runtime, SOCKET_NAME)
+    env = {
+        "HOME": home,
+        "XDG_RUNTIME_DIR": runtime,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PAM_KWALLET5_LOGIN": sockpath,
+        "QT_QPA_PLATFORM": "offscreen",
+    }
+    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+
+    proc = start_ksecretd(key, env, sockpath)
+    del key
+    if proc is None:
+        return 2
+    try:
+        send_env(sockpath, env)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return 2
+            locked = wallet_locked(env)
+            if locked is not None:
+                return 0 if not locked else 1
+            time.sleep(0.2)
+        return 2
+    except OSError:
+        return 2
+    finally:
+        cleanup(sockpath)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def check(wallet_dir, keyfile):
+    if not os.path.isfile(os.path.join(wallet_dir, "kdewallet.kwl")):
+        return 2
+    if not os.path.isfile(os.path.join(wallet_dir, "kdewallet.salt")):
+        return 2
+
+    temp = tempfile.mkdtemp(prefix="goodix-wallet-check-")
+    try:
+        copy_dir = os.path.join(temp, ".local", "share", "kwalletd")
+        os.makedirs(copy_dir)
+        for name in ("kdewallet.kwl", "kdewallet.salt", "kdewallet_attributes.json"):
+            src = os.path.join(wallet_dir, name)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(copy_dir, name))
+        runtime = os.path.join(temp, "run")
+        os.makedirs(runtime)
+        os.chmod(runtime, 0o700)
+
+        env = {
+            "HOME": temp,
+            "XDG_RUNTIME_DIR": runtime,
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "GOODIX_WALLET_KEYFILE": os.path.abspath(keyfile),
+        }
+        proc = subprocess.run(
+            [
+                "/usr/bin/dbus-run-session",
+                "--",
+                sys.executable,
+                os.path.realpath(__file__),
+                "--check-inner",
+                temp,
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        return proc.returncode
+    except (OSError, subprocess.SubprocessError):
+        return 2
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--check-inner":
+        # Internal: re-executed inside dbus-run-session by check().
+        return check_inner(args[1])
+    if len(args) == 3 and args[0] == "--check":
+        return check(args[1], args[2])
+    if len(args) != 2:
+        sys.stderr.write(
+            "usage: kwallet-unlock <socket> <pidfile>\n"
+            "       kwallet-unlock --check <kwalletd dir> <keyfile>\n"
+        )
+        return 2
+    return run(args[0], args[1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

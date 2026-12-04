@@ -1,0 +1,55 @@
+#!/bin/bash
+# goodix-fingerprint – seal a pre-derived KWallet key with systemd-creds.
+# Installed root-owned; call it through pkexec or sudo:
+#
+#   kwallet-key seal KEYFILE     # KEYFILE is a 56-byte file owned by the caller
+#   kwallet-key remove           # delete the caller's sealed key
+#
+# The wallet key itself is never stored in plain text by this script.
+# Part of https://github.com/anditv21/matebook-goodix-5110-fingerprint
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE_DIR=/var/lib/goodix-fingerprint
+
+die() { printf 'kwallet-key: %s\n' "$*" >&2; exit 1; }
+
+# pkexec sets PKEXEC_UID; sudo sets SUDO_UID. Never trust the user name.
+caller="${PKEXEC_UID:-${SUDO_UID:-}}"
+[ -n "$caller" ] || die "run through pkexec or sudo"
+case "$caller" in ''|*[!0-9]*) die "invalid caller uid";; esac
+[ "$caller" -ne 0 ] || die "refusing to seal a key for root"
+
+case "${1:-}" in
+  seal)
+    src="${2:-}"
+    [ -n "$src" ] || die "usage: kwallet-key seal KEYFILE"
+    [ -f "$src" ] || die "key file not found"
+    read -r owner perms < <(stat -c '%u %a' -- "$src") || die "cannot stat key file"
+    [ "$owner" = "$caller" ] || die "key file is not owned by the caller"
+    [ $(( 8#$perms & 8#077 )) -eq 0 ] || die "key file must not be group/world readable"
+    [ "$(stat -c %s -- "$src")" = 56 ] || die "key file must contain exactly 56 bytes"
+    command -v systemd-creds >/dev/null 2>&1 || die "systemd-creds is not installed"
+
+    install -d -m 0755 "$STATE_DIR"
+    out="$STATE_DIR/kwallet-$caller.cred"
+    tmp=$(mktemp "$STATE_DIR/.kwallet.XXXXXX") || die "cannot create temporary file"
+    rm -f "$tmp"
+    trap 'rm -f "$tmp"' EXIT
+
+    if ! systemd-creds encrypt --name="goodix-wallet-$caller" \
+         --with-key=auto --quiet -- "$src" "$tmp"; then
+      die "systemd-creds could not seal the key"
+    fi
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$out" || die "cannot install sealed key"
+    printf 'sealed %s\n' "$out"
+    ;;
+  remove)
+    rm -f "$STATE_DIR/kwallet-$caller.cred"
+    printf 'removed\n'
+    ;;
+  *)
+    die "usage: kwallet-key seal KEYFILE | kwallet-key remove"
+    ;;
+esac

@@ -2,7 +2,7 @@
 
 **English** · [Deutsch](README.de.md)
 
-Gets the fingerprint sensor of the **Huawei MateBook 14 2021** working on Linux, including the KDE lock screen.
+Gets the fingerprint sensor of the **Huawei MateBook 14 2021** working on Linux, including the KDE lock screen and KWallet unlock.
 
 **What it is:** a patch for [libfprint](https://fprint.freedesktop.org/), the user-space library behind `fprintd`.
 It is not a kernel driver and it doesn't flash firmware. Mainline libfprint doesn't support this sensor.
@@ -36,6 +36,23 @@ To unlock, rest your finger on the sensor (the power button on the MateBook 14) 
 If the install fails, the installer shows the failed step and the log file (`~/.cache/goodix-fingerprint/`).
 
 To uninstall, run `./uninstall.sh`. Adding `--purge` also deletes your saved fingerprints.
+
+## KWallet
+
+KWallet normally derives its encryption key from your login password. A fingerprint
+login never sees that password, so the wallet stays locked afterwards. The
+installer adds a small PAM session hook for this; to use it, open
+**Fingerprint → Unlock KWallet with fingerprint** and enter your wallet password
+(usually your login password) once.
+
+The app derives the wallet key, checks it against a copy of the wallet, and stores
+only that key — TPM-sealed with `systemd-creds`. The password itself is not stored.
+At the next login the hook starts `ksecretd` with the key, so the wallet is already
+unlocked. Run the setup again after changing your wallet/login password.
+
+Supported: the standard Blowfish wallet named `kdewallet` on KDE Plasma 6 with SDDM.
+GPG-encrypted wallets are not supported. If the app shows no KWallet entry, KWallet
+is not installed.
 
 ## Known issues
 - Recognition is a bit less reliable than on Windows: about 1 in 20 touches needs a second try.

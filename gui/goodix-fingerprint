@@ -79,6 +79,22 @@ T() {
       deleted) echo "Gelöscht.";;
       col_finger) echo "Finger";;
       unlock_hint) echo "Du kannst damit jetzt den Sperrbildschirm entsperren (und sudo, falls eingerichtet).";;
+      m_kwallet) echo "KWallet mit Fingerabdruck entsperren";;
+      kw_what) echo "Was möchtest du tun?";;
+      kw_on) echo "KWallet wird nach der Fingerabdruck-Anmeldung automatisch entsperrt.";;
+      kw_off) echo "KWallet ist noch nicht für die Fingerabdruck-Anmeldung eingerichtet.";;
+      kw_explain) echo "Der Wallet-Schlüssel wird einmalig aus dem Wallet-Passwort berechnet und TPM-geschützt gespeichert. Das Passwort selbst wird nicht gespeichert.";;
+      kw_setup) echo "Einrichten";;
+      kw_update) echo "Wallet-Schlüssel aktualisieren";;
+      kw_remove) echo "Fingerabdruck-Entsperrung entfernen";;
+      kw_prompt) echo "Wallet-Passwort eingeben (meist dein Anmelde-Passwort).\nEs wird nur zum Berechnen des Schlüssels verwendet und nicht gespeichert.";;
+      kw_ok) echo "✅ KWallet wird jetzt nach der Fingerabdruck-Anmeldung automatisch entsperrt.\n\nWirksam ab der nächsten Anmeldung.";;
+      kw_wrong) echo "❌ Das Passwort passt nicht zu diesem Wallet.";;
+      kw_bad_wallet) echo "Kein klassisches KWallet gefunden (kdewallet.kwl).\n\nMelde dich einmal mit Passwort an, damit das Wallet angelegt wird. GPG-verschlüsselte Wallets werden nicht unterstützt.";;
+      kw_check_fail) echo "Der Wallet-Schlüssel konnte nicht geprüft werden. Details im Protokoll:";;
+      kw_seal_fail) echo "❌ Der Schlüssel konnte nicht sicher gespeichert werden.";;
+      kw_remove_confirm) echo "Fingerabdruck-Entsperrung für KWallet wirklich entfernen?\n\nDas Wallet selbst bleibt unverändert.";;
+      kw_removed) echo "Die Fingerabdruck-Entsperrung für KWallet wurde entfernt.";;
       *) echo "$k";;
     esac
   else
@@ -130,6 +146,22 @@ T() {
       deleted) echo "Deleted.";;
       col_finger) echo "Finger";;
       unlock_hint) echo "You can now use it to unlock the lock screen (and sudo, if configured).";;
+      m_kwallet) echo "Unlock KWallet with fingerprint";;
+      kw_what) echo "What do you want to do?";;
+      kw_on) echo "KWallet is unlocked automatically after a fingerprint login.";;
+      kw_off) echo "KWallet is not set up for fingerprint login yet.";;
+      kw_explain) echo "The wallet key is derived once from your wallet password and stored protected by the TPM. The password itself is not stored.";;
+      kw_setup) echo "Set up";;
+      kw_update) echo "Update wallet key";;
+      kw_remove) echo "Remove fingerprint unlock";;
+      kw_prompt) echo "Enter your wallet password (usually your login password).\nIt is only used to derive the key and is not stored.";;
+      kw_ok) echo "✅ KWallet will now be unlocked automatically after a fingerprint login.\n\nTakes effect at the next login.";;
+      kw_wrong) echo "❌ That password does not match this wallet.";;
+      kw_bad_wallet) echo "No classic KWallet found (kdewallet.kwl).\n\nLog in with your password once so the wallet is created. GPG-encrypted wallets are not supported.";;
+      kw_check_fail) echo "Could not verify the wallet key. Details in the log:";;
+      kw_seal_fail) echo "❌ The key could not be stored securely.";;
+      kw_remove_confirm) echo "Really remove fingerprint unlock for KWallet?\n\nThe wallet itself is left unchanged.";;
+      kw_removed) echo "Fingerprint unlock for KWallet has been removed.";;
       *) echo "$k";;
     esac
   fi
@@ -173,6 +205,94 @@ fi
 fp() { "${FP_PREFIX[@]}" "$@"; }
 
 enrolled_list() { fp fprintd-list "$USERNAME" 2>&1 | sed -n 's/^ - #[0-9]*: //p'; }
+
+# ------------------------------------------------------------------ kwallet
+# KWallet derives its encryption key from the login password. A fingerprint
+# login never sees that password, so the derived key is sealed with the TPM
+# once and replayed at session start by a small PAM helper.
+KWALLET_UNLOCK=/usr/local/lib/goodix-fingerprint/kwallet-unlock
+KWALLET_KEY=/usr/local/lib/goodix-fingerprint/kwallet-key
+KWALLET_CRED="/var/lib/goodix-fingerprint/kwallet-$(id -u).cred"
+kw_available() {
+  [ -x /usr/bin/ksecretd ] && [ -x "$KWALLET_UNLOCK" ] && [ -x "$KWALLET_KEY" ] &&
+    grep -q 'goodix-fingerprint kwallet' /etc/pam.d/sddm 2>/dev/null
+}
+
+# PBKDF2-HMAC-SHA512, 50000 rounds, 56 bytes – same derivation as pam_kwallet.
+kw_derive() {   # kw_derive <salt file> <key file>; password on stdin
+  python3 -c '
+import hashlib, os, sys
+salt = open(sys.argv[1], "rb").read()
+pw = sys.stdin.buffer.readline().rstrip(b"\n")
+open(sys.argv[2], "wb").write(hashlib.pbkdf2_hmac("sha512", pw, salt, 50000, 56))
+os.chmod(sys.argv[2], 0o600)
+' "$1" "$2"
+}
+
+do_kwallet_setup() {
+  local dir="$HOME/.local/share/kwalletd" pw tmp keyfile rc
+  if [ ! -f "$dir/kdewallet.kwl" ] || [ ! -f "$dir/kdewallet.salt" ]; then
+    err "$(T kw_bad_wallet)"; return
+  fi
+  pw=$(zenity --password --title "$(T title) – $(T m_kwallet)" --text="$(T kw_prompt)" 2>/dev/null) || return
+  [ -n "$pw" ] || return
+
+  tmp=$(mktemp -d) || return
+  chmod 700 "$tmp"
+  keyfile="$tmp/wallet.key"
+  if ! printf '%s\n' "$pw" | kw_derive "$dir/kdewallet.salt" "$keyfile"; then
+    unset pw; rm -rf "$tmp"; err "$(T kw_check_fail)\n\n<tt>$LOG</tt>"; return
+  fi
+  unset pw
+
+  log "=== kwallet: checking derived key ==="
+  "$KWALLET_UNLOCK" --check "$dir" "$keyfile" >> "$LOG" 2>&1
+  rc=$?
+  if [ $rc -eq 1 ]; then
+    rm -rf "$tmp"; err "$(T kw_wrong)"; return
+  elif [ $rc -ne 0 ]; then
+    rm -rf "$tmp"; err "$(T kw_check_fail)\n\n<tt>$LOG</tt>"; return
+  fi
+
+  if pkexec "$KWALLET_KEY" seal "$keyfile" >> "$LOG" 2>&1; then
+    rm -rf "$tmp"; log "kwallet: key sealed"; msg "$(T kw_ok)"
+  else
+    rm -rf "$tmp"; log "kwallet: sealing failed"; err "$(T kw_seal_fail)"
+  fi
+}
+
+do_kwallet_remove() {
+  zenity --question --title "$(T title) – $(T m_kwallet)" --width=420 \
+    --text="$(T kw_remove_confirm)" 2>/dev/null || return
+  if pkexec "$KWALLET_KEY" remove >> "$LOG" 2>&1; then
+    log "kwallet: key removed"; msg "$(T kw_removed)"
+  else
+    log "kwallet: removal failed"; err "$(T kw_seal_fail)"
+  fi
+}
+
+do_kwallet() {
+  local action rows state
+  while true; do
+    rows=()
+    if [ -f "$KWALLET_CRED" ]; then
+      state="$(T kw_on)"
+      rows+=("$(T kw_update)" update "$(T kw_remove)" remove)
+    else
+      state="$(T kw_off)"
+      rows+=("$(T kw_setup)" setup)
+    fi
+    rows+=("$(T mg_back)" back)
+    action=$(zenity --list --title "$(T title) – $(T m_kwallet)" --width=540 --height=380 \
+      --text="$state\n\n$(T kw_explain)" --column="$(T kw_what)" --column=id \
+      --hide-column=2 --print-column=2 "${rows[@]}" 2>/dev/null) || return
+    case "$action" in
+      setup|update) do_kwallet_setup ;;
+      remove) do_kwallet_remove ;;
+      *) return ;;
+    esac
+  done
+}
 
 # Run a fprintd command behind a zenity progress window. Closing the window
 # (Cancel) stops the command immediately.
@@ -365,14 +485,20 @@ while true; do
   else
     status="$(T none_enrolled)"
   fi
+  extra=()
+  if kw_available; then
+    if [ -f "$KWALLET_CRED" ]; then extra=("$(T m_kwallet)  ✓" kwallet)
+    else extra=("$(T m_kwallet)" kwallet); fi
+  fi
   choice=$(zenity --list --title "$(T title)" --width=460 --height=360 \
       --text="$status" --column="$(T what)" --column="id" --hide-column=2 --print-column=2 \
       "$(T m_enroll)" enroll "$(T m_test)" verify "$(T m_manage)" manage \
-      "$(T m_log)" log "$(T m_lang)" lang 2>/dev/null) || exit 0
+      "$(T m_log)" log "$(T m_lang)" lang "${extra[@]}" 2>/dev/null) || exit 0
   case "$choice" in
     enroll) do_enroll ;;
     verify) do_verify ;;
     manage) do_manage ;;
+    kwallet) do_kwallet ;;
     log)    touch "$LOG"; zenity --text-info --title "$(T title) – $(T m_log)" --filename="$LOG" \
               --width=800 --height=560 2>/dev/null ;;
     lang)   toggle_lang ;;

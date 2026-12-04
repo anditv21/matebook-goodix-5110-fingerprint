@@ -22,6 +22,27 @@ if [ -f "$LOCK/MainBlock.qml" ] && grep -q "FingerprintFeedback {}" "$LOCK/MainB
 fi
 echo "==> Removing the app"
 sudo rm -rf "$SHARE" /usr/local/bin/goodix-fingerprint /usr/local/share/applications/goodix-fingerprint.desktop
+echo "==> Removing KWallet fingerprint unlock"
+if [ -f /etc/pam.d/sddm ] && grep -q 'goodix-fingerprint kwallet' /etc/pam.d/sddm; then
+  tmp=$(mktemp)
+  grep -v 'goodix-fingerprint kwallet' /etc/pam.d/sddm > "$tmp"
+  sudo install -m644 -o root -g root "$tmp" /etc/pam.d/sddm
+  rm -f "$tmp"
+fi
+# stop a ksecretd that a fingerprint login may have started, but only if the
+# pid file really points at ksecretd owned by the user whose runtime dir it is
+for pf in /run/user/[0-9]*/goodix-wallet.pid; do
+  [ -r "$pf" ] || continue
+  pid=$(cat "$pf" 2>/dev/null) || continue
+  case "$pid" in ''|*[!0-9]*) continue;; esac
+  uid=$(basename "$(dirname "$pf")")
+  [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/ksecretd ] || continue
+  [ "$(stat -c %u "/proc/$pid" 2>/dev/null)" = "$uid" ] || continue
+  sudo kill "$pid" 2>/dev/null || true
+  sudo rm -f "$pf" "$(dirname "$pf")/goodix-wallet.socket"
+done
+sudo rm -rf /usr/local/lib/goodix-fingerprint /var/lib/goodix-fingerprint
+echo "   (your wallet data was not touched)"
 echo "==> Restoring stock libfprint"
 if pacman -Qq libfprint-goodix5110 >/dev/null 2>&1; then
   sudo pacman -Rdd --noconfirm libfprint-goodix5110 $(pacman -Qq libfprint-goodix5110-debug 2>/dev/null || true)

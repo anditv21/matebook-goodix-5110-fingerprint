@@ -2,7 +2,7 @@
 
 [English](README.md) · **Deutsch**
 
-Bringt den Fingerabdrucksensor des **Huawei MateBook 14 2021** unter Linux zum Laufen, inklusive KDE-Sperrbildschirm.
+Bringt den Fingerabdrucksensor des **Huawei MateBook 14 2021** unter Linux zum Laufen, inklusive KDE-Sperrbildschirm und KWallet-Entsperrung.
 
 **Was es ist:** ein Patch für [libfprint](https://fprint.freedesktop.org/), die User-Space-Bibliothek hinter `fprintd`.
 Es ist kein Kernel-Treiber, und es wird keine Firmware geflasht. Das offizielle libfprint unterstützt den Sensor nicht.
@@ -36,6 +36,24 @@ Zum Entsperren den Finger auf den Sensor legen (beim MateBook 14 der Power-Knopf
 Wenn die Installation fehlschlägt, zeigt der Installer den fehlgeschlagenen Schritt und das Protokoll an (`~/.cache/goodix-fingerprint/`).
 
 Zum Deinstallieren `./uninstall.sh` ausführen. Mit `--purge` werden auch die gespeicherten Fingerabdrücke gelöscht.
+
+## KWallet
+
+KWallet berechnet seinen Schlüssel normalerweise aus dem Anmelde-Passwort. Bei
+einer Fingerabdruck-Anmeldung ist dieses Passwort nicht verfügbar, deshalb bleibt
+das Wallet danach gesperrt. Der Installer richtet dafür einen kleinen
+PAM-Sitzungs-Hook ein. Öffne **Fingerabdruck → KWallet mit Fingerabdruck
+entsperren** und gib einmal dein Wallet-Passwort ein (meist das Anmelde-Passwort).
+
+Die App berechnet daraus den Wallet-Schlüssel, prüft ihn an einer Kopie des
+Wallets und speichert nur den Schlüssel – TPM-geschützt mit `systemd-creds`. Das
+Passwort selbst wird nicht gespeichert. Bei der nächsten Anmeldung startet der
+Hook `ksecretd` mit diesem Schlüssel, sodass das Wallet bereits entsperrt ist.
+Nach einer Änderung des Wallet-/Anmelde-Passworts die Einrichtung erneut ausführen.
+
+Unterstützt wird das klassische Blowfish-Wallet `kdewallet` unter KDE Plasma 6 mit
+SDDM. GPG-verschlüsselte Wallets werden nicht unterstützt. Fehlt der KWallet-Eintrag
+in der App, ist KWallet nicht installiert.
 
 ## Bekannte Probleme
 - Die Erkennung ist weniger zuverlässig als unter Windows: etwa jede 20. Berührung braucht einen zweiten Versuch.

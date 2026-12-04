@@ -10,3 +10,5 @@ ds/
 dump/
 *.keylog
 tools/eval/ev
+__pycache__/
+*.pyc

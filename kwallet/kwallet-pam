@@ -1,0 +1,91 @@
+#!/bin/bash
+# goodix-fingerprint – unlock KWallet after a fingerprint login.
+#
+# This runs as root from the PAM session stack of the display manager (via
+# pam_exec). Password logins are left alone: pam_kwallet5 has already started
+# ksecretd and exported PAM_KWALLET5_LOGIN.
+#
+# For a fingerprint login we decrypt the user's TPM-sealed wallet key and start
+# ksecretd --pam-login with it. A second, unprivileged helper waits for the
+# session bus and hands the session environment to ksecretd – the same
+# handshake /usr/lib/pam_kwallet_init performs for a password login.
+#
+# Part of https://github.com/anditv21/matebook-goodix-5110-fingerprint
+set -u
+set -o pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE_DIR=/var/lib/goodix-fingerprint
+UNLOCK=/usr/local/lib/goodix-fingerprint/kwallet-unlock
+TAG=goodix-wallet
+
+log() { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+
+type="${PAM_TYPE:-}"
+user="${PAM_USER:-}"
+[ -n "$user" ] || exit 0
+uid=$(id -u -- "$user" 2>/dev/null) || exit 0
+case "$uid" in ''|*[!0-9]*) exit 0;; esac
+[ "$uid" -ge 1000 ] || exit 0                 # skip root and system users
+home=$(getent passwd "$uid" | cut -d: -f6)
+[ -n "$home" ] || exit 0
+runtime="/run/user/$uid"
+cred="$STATE_DIR/kwallet-$uid.cred"
+pidfile="$runtime/goodix-wallet.pid"
+
+# Only kill processes that really look like our ksecretd. The pid file lives in
+# a user-writable directory, so it must never make root kill an arbitrary pid.
+stop_old() {
+  [ -r "$pidfile" ] || return 0
+  local pid
+  pid=$(cat "$pidfile" 2>/dev/null) || true
+  case "$pid" in ''|*[!0-9]*) rm -f "$pidfile"; return 0;; esac
+  [ "$pid" -gt 1 ] || { rm -f "$pidfile"; return 0; }
+  [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "/usr/bin/ksecretd" ] || {
+    rm -f "$pidfile"; return 0; }
+  [ "$(stat -c %u -- "/proc/$pid" 2>/dev/null)" = "$uid" ] || {
+    rm -f "$pidfile"; return 0; }
+  kill "$pid" 2>/dev/null || true
+  rm -f "$pidfile"
+}
+
+case "$type" in
+  close_session)
+    stop_old
+    rm -f "$runtime/goodix-wallet.socket"
+    exit 0
+    ;;
+  open_session) ;;
+  *) exit 0 ;;
+esac
+
+# A password login already started ksecretd via pam_kwallet5.
+[ -z "${PAM_KWALLET5_LOGIN:-}" ] || exit 0
+
+# We are wired into sddm. If someone adds the line to another display manager,
+# still only act for graphical sessions.
+if [ "${PAM_SERVICE:-}" != "sddm" ]; then
+  case "${XDG_SESSION_TYPE:-}" in
+    x11|wayland) ;;
+    *) [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 0 ;;
+  esac
+fi
+
+[ -f "$cred" ] || exit 0
+[ -d "$runtime" ] || exit 0
+[ -x "$UNLOCK" ] || { log "missing helper $UNLOCK"; exit 0; }
+
+stop_old
+
+# Decrypt straight into the helper's stdin; the key never hits a file.
+# setsid detaches ksecretd's supervisor from the PAM session.
+systemd-creds decrypt --no-ask-password --name="goodix-wallet-$uid" \
+    -- "$cred" - \
+  | setsid setpriv --reuid="$user" --regid="$(id -gn "$user")" --init-groups \
+      --no-new-privs -- env -i \
+        HOME="$home" USER="$user" LOGNAME="$user" \
+        XDG_RUNTIME_DIR="$runtime" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        /usr/bin/python3 "$UNLOCK" "$runtime/goodix-wallet.socket" "$pidfile" \
+        2>&1 \
+  | logger -t "$TAG" &
+exit 0

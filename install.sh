@@ -6,6 +6,7 @@
 #   ./install.sh --lang de       interactive (Deutsch)
 #   ./install.sh --yes           accept all defaults, no questions
 #   ./install.sh --no-lockscreen skip the KDE lock screen indicator
+#   ./install.sh --no-kwallet    skip the KWallet fingerprint unlock
 #   ./install.sh --no-enroll     don't open the enrollment window at the end
 #
 # Everything is logged to ~/.cache/goodix-fingerprint/install-<date>.log
@@ -13,6 +14,7 @@ set -Eeuo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARE=/usr/local/share/goodix-fingerprint
+LIB=/usr/local/lib/goodix-fingerprint
 BIN=/usr/local/bin/goodix-fingerprint
 PKGNAME=libfprint-goodix5110
 LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/goodix-fingerprint"
@@ -20,13 +22,14 @@ LOG="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
 BUILD_DIR="$LOG_DIR/build"
 mkdir -p "$LOG_DIR"
 
-LANG_CODE="" ; ASSUME_YES=0 ; WANT_LOCKSCREEN=1 ; WANT_ENROLL=1
+LANG_CODE="" ; ASSUME_YES=0 ; WANT_LOCKSCREEN=1 ; WANT_ENROLL=1 ; WANT_KWALLET=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --lang) LANG_CODE="${2:-en}"; shift ;;
     --lang=*) LANG_CODE="${1#--lang=}" ;;
     -y|--yes) ASSUME_YES=1 ;;
     --no-lockscreen) WANT_LOCKSCREEN=0 ;;
+    --no-kwallet) WANT_KWALLET=0 ;;
     --no-enroll) WANT_ENROLL=0 ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 2 ;;
@@ -82,6 +85,12 @@ T() {
       replacing) echo "Ersetze vorhandenes Paket:";;
       restore) echo "Installation fehlgeschlagen – stelle das originale libfprint wieder her.";;
       s_gui) echo "Einrichtungs-App installieren";;
+      s_kwallet) echo "KWallet-Entsperrung";;
+      kwallet_skip) echo "KWallet nicht gefunden – übersprungen.";;
+      kwallet_on) echo "KWallet wird nach einer Fingerabdruck-Anmeldung automatisch entsperrt (Einrichtung in der App).";;
+      kwallet_pam) echo "PAM-Sitzung für KWallet ergänzt.";;
+      kwallet_already) echo "PAM-Sitzung für KWallet ist bereits eingerichtet.";;
+      kwallet_off) echo "KWallet-Entsperrung auf Wunsch übersprungen.";;
       s_lock) echo "KDE-Sperrbildschirm";;
       lock_q) echo "Fingerabdruck-Anzeige auf dem KDE-Sperrbildschirm installieren?";;
       lock_skip) echo "Kein KDE Plasma gefunden – übersprungen.";;
@@ -111,6 +120,12 @@ T() {
       replacing) echo "Replacing installed package:";;
       restore) echo "Installation failed – restoring the original libfprint.";;
       s_gui) echo "Installing the enrollment app";;
+      s_kwallet) echo "KWallet unlock";;
+      kwallet_skip) echo "KWallet not found – skipped.";;
+      kwallet_on) echo "KWallet is unlocked automatically after a fingerprint login (set it up in the app).";;
+      kwallet_pam) echo "Added the KWallet PAM session hook.";;
+      kwallet_already) echo "The KWallet PAM session hook is already installed.";;
+      kwallet_off) echo "KWallet unlock skipped as requested.";;
       s_lock) echo "KDE lock screen";;
       lock_q) echo "Install the fingerprint indicator on the KDE lock screen?";;
       lock_skip) echo "KDE Plasma not found – skipped.";;
@@ -143,7 +158,7 @@ ask() {
 say "${B}Goodix 27c6:5110 fingerprint installer${N}"
 say "$(T intro)"
 say "$(T logfile): $LOG"
-log "args: lang=$LANG_CODE yes=$ASSUME_YES lockscreen=$WANT_LOCKSCREEN enroll=$WANT_ENROLL repo=$REPO_DIR"
+log "args: lang=$LANG_CODE yes=$ASSUME_YES lockscreen=$WANT_LOCKSCREEN kwallet=$WANT_KWALLET enroll=$WANT_ENROLL repo=$REPO_DIR"
 
 # ------------------------------------------------------------------ checks
 step "$(T s_check)"
@@ -207,6 +222,42 @@ mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/goodix-fingerprint"
 echo "$LANG_CODE" > "${XDG_CONFIG_HOME:-$HOME/.config}/goodix-fingerprint/lang"
 command -v update-desktop-database >/dev/null && sudo update-desktop-database -q /usr/local/share/applications || true
 ok "$BIN"
+
+# ------------------------------------------------------------------ kwallet
+step "$(T s_kwallet)"
+if [ "$WANT_KWALLET" = 0 ]; then
+  say "$(T kwallet_off)"
+elif [ ! -x /usr/bin/ksecretd ] || [ ! -f /usr/lib/security/pam_kwallet5.so ]; then
+  say "$(T kwallet_skip)"
+else
+  sudo install -Dm755 "$REPO_DIR/kwallet/kwallet-key" "$LIB/kwallet-key"
+  sudo install -Dm755 "$REPO_DIR/kwallet/kwallet-pam" "$LIB/kwallet-pam"
+  sudo install -Dm755 "$REPO_DIR/kwallet/kwallet-unlock" "$LIB/kwallet-unlock"
+
+  PAM=/etc/pam.d/sddm
+  HOOK="session     optional    pam_exec.so quiet $LIB/kwallet-pam  # goodix-fingerprint kwallet"
+  if [ ! -f "$PAM" ]; then
+    say "$(T kwallet_skip)"
+  elif grep -q 'goodix-fingerprint kwallet' "$PAM"; then
+    ok "$(T kwallet_already)"
+  else
+    tmp=$(mktemp)
+    awk -v hook="$HOOK" '
+      { line[NR] = $0 }
+      /^[[:space:]]*-?[[:space:]]*session[[:space:]]+[^#]*pam_kwallet5\.so/ { at = NR }
+      END {
+        for (i = 1; i <= NR; i++) {
+          print line[i]
+          if (i == at) print hook
+        }
+        if (!at) print hook
+      }' "$PAM" > "$tmp"
+    sudo install -m644 -o root -g root "$tmp" "$PAM"
+    rm -f "$tmp"
+    ok "$(T kwallet_pam)"
+  fi
+  ok "$(T kwallet_on)"
+fi
 
 # ------------------------------------------------------------------ lock screen
 step "$(T s_lock)"
