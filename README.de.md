@@ -55,8 +55,22 @@ Unterstützt wird das klassische Blowfish-Wallet `kdewallet` unter KDE Plasma 6 
 SDDM. GPG-verschlüsselte Wallets werden nicht unterstützt. Fehlt der KWallet-Eintrag
 in der App, ist KWallet nicht installiert.
 
+## Dual-Boot mit Windows
+
+Ist Windows parallel zu Linux installiert, kann es beim nächsten Windows-Boot
+heimlich den internen TLS-Schlüssel (PSK) des Sensors ändern. Linux kann den
+Sensor danach nicht mehr ansprechen: Einlesen/Entsperren schlägt mit
+`enroll-unknown-error` oder einem TLS-/Cipher-Fehler im Log fehl, und der
+Sensor reagiert auf nichts mehr (auch nicht auf einen USB-Reset oder
+Suspend/Resume) – bis zum nächsten Neustart.
+
+Das lässt sich reparieren, ohne irgendwas neu zu installieren – siehe
+[`tools/dual-boot-psk-reset/`](tools/dual-boot-psk-reset/) für Diagnose-Script
+und Fix.
+
 ## Bekannte Probleme
 - Die Erkennung ist weniger zuverlässig als unter Windows: etwa jede 20. Berührung braucht einen zweiten Versuch.
+- Windows im Dual-Boot kann den Sensor unter Linux kaputt machen, bis der Fix oben erneut ausgeführt wird.
 
 ## Danksagung
 - [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint) und fprintd
