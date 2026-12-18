@@ -19,6 +19,10 @@ Safety:
   * stops on first failure; never erases a second time
   * after erase it re-opens the re-enumerated device and continues into IAP
   * recovery on any failure after erase = re-run from step 2 (sensor stays in IAP; do not power off)
+  * steps 2-5 retry a few times with short delays before giving up - in
+    practice the sensor is sometimes not fully settled right after
+    re-enumerating into IAP and the very next command times out, even
+    though the device is fine and a retry a couple seconds later succeeds
 """
 import os
 import sys
@@ -55,6 +59,24 @@ PSK_WHITE_BOX = bytes.fromhex(
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+def retry(desc, tries, delay, fn):
+    """Call fn() up to `tries` times, sleeping `delay`s between attempts.
+    Returns fn()'s return value on the first success, or re-raises the last
+    exception if every attempt failed. Observed in practice: the sensor is
+    sometimes not fully settled right after re-enumerating into IAP mode, and
+    the very next command times out even though a retry a couple seconds
+    later succeeds fine."""
+    last = None
+    for attempt in range(1, tries + 1):
+        try:
+            return fn()
+        except Exception as e:
+            last = e
+            log(f"{desc}: attempt {attempt}/{tries} failed ({type(e).__name__}: {e})")
+            if attempt < tries:
+                time.sleep(delay)
+    raise last
 
 def crc32_mpeg(data):
     c = 0xFFFFFFFF
@@ -126,9 +148,12 @@ def main():
             usb.util.dispose_resources(dev)
         except Exception:
             pass
-        time.sleep(2.0)
+        time.sleep(4.0)
         dev, d, usb = open_device(goodix, protocol, usb)
-        log("re-opened device in IAP")
+        # confirm the device actually settled before moving on - a bare nop()
+        # swallows its own timeout, so probe with something that must ACK
+        retry("post-reopen settle check", 4, 2.0, lambda: d.firmware_version())
+        log("re-opened device in IAP, confirmed responsive")
     except Exception as e:
         log(f"FATAL during erase/reopen: {e}")
         log("If the sensor is in IAP (MILAN_ST411SEC_IAP_12101), re-run this script; do NOT power off.")
@@ -139,12 +164,14 @@ def main():
 
     # ---- step 2/3: PSK
     try:
-        ok = d.preset_psk_write(0xBB010003, PSK_WHITE_BOX)
+        ok = retry("preset_psk_write", 4, 2.0,
+                    lambda: d.preset_psk_write(0xBB010003, PSK_WHITE_BOX))
         log(f"preset_psk_write -> {ok}")
     except Exception as e:
         log(f"PSK write error: {type(e).__name__} {e}"); ok = False
     try:
-        success, flags, psk = d.preset_psk_read(0xBB020003)
+        success, flags, psk = retry("preset_psk_read", 4, 2.0,
+                                     lambda: d.preset_psk_read(0xBB020003))
         digest = psk.hex() if psk else "-"
         log(f"preset_psk_read success={success} flags=0x{flags:08x} digest={digest}")
         psk_ok = (psk == PMK_HASH)
@@ -158,10 +185,15 @@ def main():
     try:
         length = len(fw)
         for i in range(0, length, CHUNK):
-            if not d.write_firmware(i, fw[i:i + CHUNK]):
-                raise ValueError(f"write_firmware failed at offset {i}")
+            chunk = fw[i:i + CHUNK]
+            offset = i
+            result = retry(f"write_firmware@{offset}", 3, 1.0,
+                            lambda: d.write_firmware(offset, chunk))
+            if not result:
+                raise ValueError(f"write_firmware failed at offset {offset}")
         log(f"wrote {length} bytes in {(length + CHUNK - 1)//CHUNK} chunks")
-        if not d.check_firmware(0, length, crc):
+        if not retry("check_firmware", 3, 2.0,
+                      lambda: d.check_firmware(0, length, crc)):
             raise ValueError("check_firmware CRC failed")
         log(f"check_firmware OK crc=0x{crc:08X}")
     except Exception as e:
