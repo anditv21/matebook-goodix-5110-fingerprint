@@ -69,6 +69,11 @@ script and the fix.
 ## Known issues
 - Recognition is a bit less reliable than on Windows: about 1 in 20 touches needs a second try.
 - Dual-booting Windows can break the sensor on Linux until you re-run the fix above.
+- On some older installs, `/etc/pam.d/sddm` ended up with a direct `pam_fprintd.so` line in its
+  own auth stack (instead of only the separate, parallel `kde-fingerprint` service this project
+  uses). That serializes fingerprint before password, so if the sensor doesn't respond, typing
+  your correct password at the SDDM login screen can still hang for minutes. `install.sh` now
+  detects and removes that line automatically on every run.
 
 ## Credits
 - [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint) and fprintd

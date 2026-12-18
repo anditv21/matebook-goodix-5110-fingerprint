@@ -95,6 +95,9 @@ T() {
       lock_q) echo "Fingerabdruck-Anzeige auf dem KDE-Sperrbildschirm installieren?";;
       lock_skip) echo "Kein KDE Plasma gefunden – übersprungen.";;
       pam_note) echo "Sperrbildschirm: 5 Versuche / 5 Minuten statt 3 / 30 s.";;
+      s_sddm_fix) echo "SDDM-Anmeldung prüfen";;
+      sddm_fix_done) echo "Veraltete direkte Fingerabdruck-Prüfung aus der SDDM-Anmeldung entfernt (blockierte sonst die Passworteingabe, wenn der Sensor nicht reagiert).";;
+      sddm_fix_clean) echo "SDDM-Anmeldung ist bereits sauber.";;
       s_service) echo "Dienst neu starten";;
       done) echo "Fertig!";;
       start_app) echo "Starte die App „Fingerprint“ aus dem Startmenü, um Finger einzurichten.";;
@@ -130,6 +133,9 @@ T() {
       lock_q) echo "Install the fingerprint indicator on the KDE lock screen?";;
       lock_skip) echo "KDE Plasma not found – skipped.";;
       pam_note) echo "Lock screen: 5 attempts / 5 minutes instead of 3 / 30 s.";;
+      s_sddm_fix) echo "Checking SDDM login";;
+      sddm_fix_done) echo "Removed a stale direct fingerprint check from the SDDM login (it used to block password entry when the sensor wasn't responding).";;
+      sddm_fix_clean) echo "SDDM login is already clean.";;
       s_service) echo "Restarting the service";;
       done) echo "Done!";;
       start_app) echo "Open the app \"Fingerprint\" from your application menu to enroll fingers.";;
@@ -276,6 +282,28 @@ elif [ "$WANT_LOCKSCREEN" = 1 ] && ask "$(T lock_q)" y; then
     ok "$(T pam_note)"
   fi
   ok "$(T s_lock)"
+fi
+
+# --------------------------------------------------- stale direct SDDM fprintd check
+# The fingerprint indicator above (and the lock screen) already get working
+# biometric auth in parallel with the password, via the separate
+# "kde-fingerprint" PAM service that KDE's own Authenticators API drives.
+# An earlier, cruder approach instead put `pam_fprintd.so` directly into
+# /etc/pam.d/sddm's own auth stack, BEFORE the password check. Since it's not
+# parallel, that serializes things: if the sensor doesn't respond (e.g. after
+# a dual-booted Windows re-provisioned it, see tools/dual-boot-psk-reset/),
+# the SDDM login screen can sit for minutes even after a correct password is
+# typed, before it ever reaches the password check. Clean that up if found.
+step "$(T s_sddm_fix)"
+if [ -f /etc/pam.d/sddm ] && grep -qE '^[[:space:]]*auth[[:space:]]+(sufficient|required|requisite)[[:space:]]+pam_fprintd\.so' /etc/pam.d/sddm; then
+  sudo cp -a /etc/pam.d/sddm "/etc/pam.d/sddm.bak-before-sddm-fprintd-fix-$(date +%Y%m%d%H%M%S)"
+  tmp=$(mktemp)
+  grep -vE '^[[:space:]]*auth[[:space:]]+(sufficient|required|requisite)[[:space:]]+pam_fprintd\.so' /etc/pam.d/sddm > "$tmp"
+  sudo install -m644 -o root -g root "$tmp" /etc/pam.d/sddm
+  rm -f "$tmp"
+  ok "$(T sddm_fix_done)"
+else
+  ok "$(T sddm_fix_clean)"
 fi
 
 # ------------------------------------------------------------------ service
