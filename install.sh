@@ -196,7 +196,8 @@ ok "pacman: ${DEPS[*]}"
 # ------------------------------------------------------------------ build
 step "$(T s_build)"
 rm -rf "$BUILD_DIR"; mkdir -p "$BUILD_DIR"
-cp "$REPO_DIR/packaging/PKGBUILD" "$REPO_DIR/patches/goodix-5110-matebook.patch" "$BUILD_DIR/"
+cp "$REPO_DIR/packaging/PKGBUILD" "$REPO_DIR/patches/goodix-5110-matebook.patch" \
+   "$REPO_DIR/patches/goodix-5110-per-device-psk.patch" "$BUILD_DIR/"
 cd "$BUILD_DIR"
 makepkg -f --noconfirm --nocheck
 cd "$REPO_DIR"
@@ -219,6 +220,17 @@ if ! sudo pacman -U --noconfirm "$PKG"; then
   false
 fi
 ok "$PKGNAME $(pacman -Q $PKGNAME | cut -d' ' -f2)"
+
+# ------------------------------------------------------------ per-device PSK
+# If this sensor carries a unique (Windows-provisioned) PSK rather than the
+# all-zero factory key, the driver reads it from /etc/goodix-fp/psk.bin. Install
+# one if the user placed it at $REPO_DIR/psk.bin or pointed $GOODIX_PSK at it.
+# See tools/windows-psk-recovery/ for how to recover it without reflashing.
+PSK_SRC="${GOODIX_PSK:-$REPO_DIR/psk.bin}"
+if [ -f "$PSK_SRC" ]; then
+  sudo install -Dm600 "$PSK_SRC" /etc/goodix-fp/psk.bin
+  ok "per-device PSK -> /etc/goodix-fp/psk.bin"
+fi
 
 # ------------------------------------------------------------------ app
 step "$(T s_gui)"

@@ -62,9 +62,13 @@ Linux then can't talk to the sensor anymore: enrollment/unlock fails with
 `enroll-unknown-error` or a TLS/cipher error in the log, and the sensor stops
 responding to anything (even a USB reset or suspend/resume) until you reboot.
 
-This is recoverable without reinstalling anything — see
-[`tools/dual-boot-psk-reset/`](tools/dual-boot-psk-reset/) for the diagnosis
-script and the fix.
+This is recoverable without reinstalling anything. Two options:
+
+- **Reset the key** (reflash the sensor back to the all-zero factory PSK) — see
+  [`tools/dual-boot-psk-reset/`](tools/dual-boot-psk-reset/).
+- **Keep the key** (recover the PSK Windows provisioned and use it, no reflash)
+  — see [`tools/windows-psk-recovery/`](tools/windows-psk-recovery/). The driver
+  reads a per-device key from `/etc/goodix-fp/psk.bin` when present.
 
 ## Known issues
 - Recognition is a bit less reliable than on Windows: about 1 in 20 touches needs a second try.

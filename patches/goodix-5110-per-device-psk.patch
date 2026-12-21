@@ -1,0 +1,127 @@
+diff --git a/libfprint/drivers/goodixtls/goodix511.h b/libfprint/drivers/goodixtls/goodix511.h
+index eba297b..70b09bb 100644
+--- a/libfprint/drivers/goodixtls/goodix511.h
++++ b/libfprint/drivers/goodixtls/goodix511.h
+@@ -33,6 +33,9 @@
+  * dynamically — see goodixtls5xx_check_preset_psk_read(). */
+ #define GOODIX_511_PSK_FLAGS (0xbb020003)
+ 
++/* Expected handshake reset number. Informational only: the check in
++ * goodixtls5xx_check_reset() warns but does not fail on a mismatch, since this
++ * value varies by firmware variant (1024 here, 2048 on GF_ST411SEC_APP_1212x). */
+ #define GOODIX_511_RESET_NUMBER (1024)
+ 
+ static const guint8 goodix_511_config[]
+diff --git a/libfprint/drivers/goodixtls/goodix5xx.c b/libfprint/drivers/goodixtls/goodix5xx.c
+index 050c8ce..a4b95f9 100644
+--- a/libfprint/drivers/goodixtls/goodix5xx.c
++++ b/libfprint/drivers/goodixtls/goodix5xx.c
+@@ -269,6 +269,69 @@ psk_write_done(FpDevice *dev, gboolean success, gpointer user_data, GError *erro
+ extern guint8 goodix_tls_psk[64];
+ extern guint16 goodix_tls_psk_len;
+ 
++/* Load the host-side TLS PSK that this sensor was provisioned with.
++ *
++ * Source, in order: the GOODIX_TLS_PSK_FILE env var, else /etc/goodix-fp/psk.bin.
++ * The file may hold the raw key bytes (16..64) or a hex string (e.g. 64 hex
++ * chars for a 32-byte key). If no file is found, fall back to the all-zero
++ * factory key, which is what sensors flashed via goodix-fp-dump use.
++ *
++ * Per-device sensors (e.g. provisioned by the vendor Windows driver) carry a
++ * unique key; put its 32 raw bytes in the file above. The key itself is never
++ * logged. */
++static void
++goodix5xx_load_host_psk(void)
++{
++  const gchar *path = g_getenv("GOODIX_TLS_PSK_FILE");
++  gchar *contents = NULL;
++  gsize len = 0;
++
++  if (path == NULL)
++    path = "/etc/goodix-fp/psk.bin";
++
++  /* default: all-zero 32-byte factory PSK */
++  memset(goodix_tls_psk, 0, sizeof(goodix_tls_psk));
++  goodix_tls_psk_len = 32;
++
++  if (!g_file_get_contents(path, &contents, &len, NULL))
++    {
++      fp_dbg("goodixtls: no host PSK at %s; using all-zero factory key", path);
++      return;
++    }
++
++  while (len > 0 && g_ascii_isspace(contents[len - 1]))
++    len--;
++
++  gboolean is_hex = (len >= 32 && (len % 2) == 0);
++  for (gsize i = 0; is_hex && i < len; i++)
++    is_hex = g_ascii_isxdigit(contents[i]);
++
++  if (is_hex)
++    {
++      gsize n = len / 2;
++      if (n > sizeof(goodix_tls_psk))
++        n = sizeof(goodix_tls_psk);
++      for (gsize i = 0; i < n; i++)
++        goodix_tls_psk[i] =
++          (g_ascii_xdigit_value(contents[2 * i]) << 4) |
++          g_ascii_xdigit_value(contents[2 * i + 1]);
++      goodix_tls_psk_len = n;
++    }
++  else if (len >= 16 && len <= sizeof(goodix_tls_psk))
++    {
++      memcpy(goodix_tls_psk, contents, len);
++      goodix_tls_psk_len = len;
++    }
++  else
++    {
++      fp_warn("goodixtls: PSK file %s has unexpected size %" G_GSIZE_FORMAT
++              "; using all-zero factory key", path, len);
++    }
++
++  fp_dbg("goodixtls: loaded host PSK from %s (len=%u)", path, goodix_tls_psk_len);
++  g_free(contents);
++}
++
+ void
+ goodixtls5xx_check_preset_psk_read(FpDevice *dev, gboolean success, guint32 flags,
+                                    guint8 *psk, guint16 length, gpointer user_data,
+@@ -300,12 +363,11 @@ goodixtls5xx_check_preset_psk_read(FpDevice *dev, gboolean success, guint32 flag
+   fp_dbg("Device PSK: 0x%s (flags=0x%08x, len=%u)", psk_str, flags, length);
+   g_printerr("[goodixtls] Device PSK: 0x%s (flags=0x%08x, len=%u)\n", psk_str, flags, length);
+ 
+-  /* PSK is already provisioned (factory digest ba1a8603...d72d43 + all-zero TLS key).
+-     On MILAN_ST411SEC_IAP family, APP-mode 0xe0 PSK-write is silently ignored and
+-     times out; do NOT send it. Just use all-zero TLS PSK. */
+-  goodix_tls_psk[0]=0;
+-  memset(goodix_tls_psk, 0, 64);
+-  goodix_tls_psk_len = 32;
++  /* The sensor keeps whatever TLS PSK it was provisioned with; APP-mode 0xe0
++     PSK-write is silently ignored on this family, so do NOT write one. Load the
++     host-side copy of that key (file, else all-zero factory default) and use it
++     for the TLS handshake. */
++  goodix5xx_load_host_psk();
+   fpi_ssm_next_state(user_data);
+ }
+ 
+@@ -346,14 +408,14 @@ goodixtls5xx_check_reset(FpDevice *dev, gboolean success, guint16 number,
+ 
+   fp_dbg("Device reset number: %d", number);
+ 
++  /* The reset number is a firmware-reported handshake sanity value, not a
++   * security check. It varies across GF511 firmware variants (1024 on the
++   * MILAN/411SEC family, 2048 on GF_ST411SEC_APP_1212x). Warn on an unexpected
++   * value but continue, so a new variant works without a code change. */
+   FpiDeviceGoodixTls5xxClass *cls = FPI_DEVICE_GOODIXTLS5XX_GET_CLASS(dev);
+   if (number != cls->reset_number)
+-    {
+-      g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+-                  "Invalid device reset number: %d", number);
+-      fpi_ssm_mark_failed(user_data, error);
+-      return;
+-    }
++    fp_warn("Unexpected device reset number %d (expected %d); continuing",
++            number, cls->reset_number);
+ 
+   fpi_ssm_next_state(user_data);
+ }
